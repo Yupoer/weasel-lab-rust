@@ -88,12 +88,13 @@ class ServerImpl : public CWindowImpl<ServerImpl, CWindow, ServerWinTraits>
 
  private:
   void _Finailize();
-  template <typename _Resp>
-  void HandlePipeMessage(PipeMessage pipe_msg, _Resp resp);
+  DWORD HandlePipeMessage(PipeMessage pipe_msg);
 
   // Construct the attributes before the channel stores their address.
   SecurityAttribute sa;
   std::unique_ptr<PipeServer> channel;
+  // Non-owning, set only while the serialized request handler is executing.
+  PipeChannel<DWORD, PipeMessage>* m_requestChannel = nullptr;
   std::unique_ptr<boost::thread> pipeThread;
   RequestHandler* m_pRequestHandler;  // reference
   std::map<UINT, CommandHandler> m_MenuHandlers;
