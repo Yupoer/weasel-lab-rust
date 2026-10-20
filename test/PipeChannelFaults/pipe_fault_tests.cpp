@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -267,6 +268,97 @@ void FailedResponseNeverConnectsToListener() {
   }
   Check(api.closed.size() == 1, "failed response did not close its owner handle");
 }
+
+// The production PipeMessage is three 32-bit fields. Avoid including the
+// full TSF/utility frontend in this transport-only test.
+struct RequestHeader {
+  DWORD command;
+  DWORD wparam;
+  DWORD lparam;
+};
+static_assert(sizeof(RequestHeader) == 12, "request wire header must be 12 bytes");
+static_assert(sizeof(wchar_t) == 2, "Windows wire text is UTF-16");
+
+template <typename Header>
+std::vector<char> Frame(const Header& header, const std::wstring& body) {
+  std::vector<char> frame(sizeof(header) + (body.size() + 1) * sizeof(wchar_t));
+  std::memcpy(frame.data(), &header, sizeof(header));
+  std::memcpy(frame.data() + sizeof(header), body.c_str(),
+              (body.size() + 1) * sizeof(wchar_t));
+  return frame;
+}
+template <typename Header>
+void QueueFrame(const std::vector<char>& frame) {
+  Check(frame.size() > sizeof(Header), "fixture must contain a body");
+  const auto body = frame.begin() + sizeof(Header);
+  api.reads.push_back({FALSE, static_cast<DWORD>(sizeof(Header)), ERROR_MORE_DATA,
+                       std::vector<char>(frame.begin(), body)});
+  api.reads.push_back({TRUE, static_cast<DWORD>(frame.size() - sizeof(Header)),
+                       ERROR_SUCCESS, std::vector<char>(body, frame.end())});
+}
+std::wstring ClientMetadata(const std::wstring& app, const std::wstring& type) {
+  return L"action=session\nsession.client_app=" + app +
+         L"\nsession.client_type=" + type + L"\n.\n";
+}
+std::vector<char> WriteClientRequest(const std::wstring& app,
+                                    const std::wstring& type) {
+  Reset();
+  weasel::PipeChannel<RequestHeader, DWORD> client(L"unused-client-metadata");
+  // Use the actual packet writer and exact _WriteClientInfo text layout.
+  client << L"action=session\n";
+  client << L"session.client_app=" << app.c_str() << L"\n";
+  client << L"session.client_type=" << type.c_str() << L"\n";
+  client << L".\n";
+  const DWORD response = 1;
+  std::vector<char> response_bytes(sizeof(response));
+  std::memcpy(response_bytes.data(), &response, sizeof(response));
+  api.reads.push_back({TRUE, sizeof(response), ERROR_SUCCESS, response_bytes});
+  RequestHeader request{WM_APP + 2, 0, 0};
+  Check(client.Transact(request) == 1, "fixture client response failed");
+  Check(api.writes.size() == 1 && api.writes[0].size == 64 * 1024,
+        "production metadata writer must preserve fixed-size wire frame");
+  return api.writes[0].data;
+}
+void StartSessionMetadataRoundTrip(const std::wstring& app,
+                                  const std::wstring& type) {
+  const auto frame = WriteClientRequest(app, type);
+  Reset();
+  QueueFrame<RequestHeader>(frame);
+  weasel::PipeConnection<DWORD, RequestHeader> server(Handle(42), L"unused-metadata");
+  const auto request = server.Receive();
+  Check(request.command == WM_APP + 2, "request command header changed");
+  // This is the exact pointer passed by OnStartSession into AddSession.
+  const std::wstring received(
+      reinterpret_cast<const wchar_t*>(server.ReceiveBuffer()));
+  Check(received == ClientMetadata(app, type),
+        "AddSession body pointer skipped or damaged metadata bytes");
+  Check(received.find(L"\nsession.client_app=" + app + L"\n") != std::wstring::npos,
+        "client_app line was not preserved");
+  Check(received.find(L"\nsession.client_type=" + type + L"\n") != std::wstring::npos,
+        "client_type line was not preserved");
+}
+void ShortBodyIsNotSkipped() {
+  Reset();
+  const RequestHeader header{WM_APP + 2, 0, 0};
+  QueueFrame<RequestHeader>(Frame(header, L".\n"));
+  weasel::PipeConnection<DWORD, RequestHeader> server(Handle(42), L"unused-short-body");
+  server.Receive();
+  Check(std::wstring(reinterpret_cast<const wchar_t*>(server.ReceiveBuffer())) == L".\n",
+        "short body was skipped by an extra header offset");
+}
+void ClientResponseBodyRemainsUnshifted() {
+  Reset();
+  const std::wstring expected =
+      L"action=status,context\nstatus.ascii_mode=0\ncontext.preedit=fixture\n.\n";
+  QueueFrame<DWORD>(Frame(DWORD{1}, expected));
+  weasel::PipeChannel<RequestHeader, DWORD> client(L"unused-client-response");
+  RequestHeader request{WM_APP + 4, 1, 1};
+  Check(client.Transact(request) == 1, "response header changed");
+  const std::function<bool(LPWSTR, UINT)> handler = [&](LPWSTR body, UINT length) {
+    return length == 32 * 1024 && std::wstring(body) == expected;
+  };
+  Check(client.HandleResponseData(handler), "client HandleResponseData body layout changed");
+}
 }  // namespace
 
 int main() {
@@ -281,7 +373,11 @@ int main() {
     ReadHeaderAndRemainingBody();
     ConnectionReadDoesNotResetAnotherResponse();
     FailedResponseNeverConnectsToListener();
-    std::cout << "PASS: 10 production pipe fault/ownership/isolation cases; mocked Win32 only\n";
+    StartSessionMetadataRoundTrip(L"fixture.exe", L"tsf");
+    StartSessionMetadataRoundTrip(L"long_" + std::wstring(240, L'x') + L".exe", L"ime");
+    ShortBodyIsNotSkipped();
+    ClientResponseBodyRemainsUnshifted();
+    std::cout << "PASS: 14 production pipe fault/ownership/isolation/framing cases; mocked Win32 only\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';

@@ -50,6 +50,9 @@ struct IPCMetadata {
 
 // 處理請求之物件
 struct RequestHandler {
+  // Consume EatLine synchronously before the request method returns. The
+  // callback writes the current connection's response packet; do not retain
+  // it in a member, background task, event queue, or notification handler.
   using EatLine = std::function<bool(std::wstring&)>;
   RequestHandler() {}
   virtual ~RequestHandler() {}

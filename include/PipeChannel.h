@@ -105,7 +105,9 @@ class PipeChannel : public PipeChannelBase {
 
   char* SendBuffer() const { return buffer.get() + _MsgSize; }
 
-  char* ReceiveBuffer() const { return buffer.get() + _ResSize; }
+  // _Receive consumes the fixed header separately, then stores only the
+  // remaining body at buffer[0]. Do not skip the header a second time.
+  char* ReceiveBuffer() const { return buffer.get(); }
 
   template <typename _TyHandler>
   bool HandleResponseData(_TyHandler const& handler) {
