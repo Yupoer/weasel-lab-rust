@@ -3,7 +3,6 @@
 #include <map>
 #include <Winnt.h>   // for security attributes constants
 #include <aclapi.h>  // for ACL
-#include <boost/thread.hpp>
 #include <PipeChannel.h>
 
 #include "SecurityAttribute.h"
@@ -95,7 +94,6 @@ class ServerImpl : public CWindowImpl<ServerImpl, CWindow, ServerWinTraits>
   std::unique_ptr<PipeServer> channel;
   // Non-owning, set only while the serialized request handler is executing.
   PipeChannel<DWORD, PipeMessage>* m_requestChannel = nullptr;
-  std::unique_ptr<boost::thread> pipeThread;
   RequestHandler* m_pRequestHandler;  // reference
   std::map<UINT, CommandHandler> m_MenuHandlers;
   HMODULE m_hUser32Module;
