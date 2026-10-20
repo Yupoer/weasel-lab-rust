@@ -4,26 +4,41 @@
 #include <Windows.h>
 #include <resource.h>
 #include <WeaselUtility.h>
-#include <PipeConnection.h>
+#include <OverlappedPipeConnection.h>
+#include <PipeThreadDrain.h>
+#include <atomic>
+#include <list>
+#include <thread>
 
 namespace weasel {
 class PipeServer : public PipeChannel<DWORD, PipeMessage> {
  public:
-  using ServerRunner = std::function<void()>;
-  using Connection = PipeConnection<DWORD, PipeMessage>;
+  using Connection = OverlappedPipeConnection<DWORD, PipeMessage>;
   using ServerHandler = std::function<DWORD(PipeMessage, Connection&)>;
 
   PipeServer(std::wstring&& pn_cmd, SECURITY_ATTRIBUTES* s);
+  ~PipeServer();
 
  public:
-  void Listen(ServerHandler const& handler);
-  /* Get a server runner */
-  ServerRunner GetServerRunner(ServerHandler const& handler);
+  void Start(ServerHandler handler, std::function<void()> stopped);
+  void RequestStop();
+  bool Stopping() const;
+  void Drain();
 
  private:
-  static void _ProcessPipeThread(HANDLE pipe,
-                                 const std::wstring& name,
-                                 ServerHandler const& handler);
+  void Listen(ServerHandler const& handler);
+  void ReapFinished();
+  static void Process(Connection& connection, HANDLE stop,
+                       ServerHandler const& handler);
+  struct Worker {
+    std::thread thread;
+    std::atomic<bool> done{false};
+  };
+  SECURITY_ATTRIBUTES* security_;
+  HANDLE stop_;
+  std::thread listener_;
+  // Only the listener mutates this list. Drain reads it after listener join.
+  std::list<std::unique_ptr<Worker>> workers_;
 };
 }  // namespace weasel
 
@@ -43,13 +58,7 @@ ServerImpl::~ServerImpl() {
 }
 
 void ServerImpl::_Finailize() {
-  if (pipeThread != nullptr) {
-    pipeThread->interrupt();
-    pipeThread = nullptr;
-  } else {
-    // avoid finalize again
-    return;
-  }
+  channel->Drain();
 
   if (IsWindow()) {
     DestroyWindow();
@@ -60,6 +69,7 @@ LRESULT ServerImpl::OnColorChange(UINT uMsg,
                                   WPARAM wParam,
                                   LPARAM lParam,
                                   BOOL& bHandled) {
+  if (channel->Stopping()) return 0;
   if (IsUserDarkMode() != m_darkMode) {
     m_darkMode = IsUserDarkMode();
     m_pRequestHandler->UpdateColorTheme(m_darkMode);
@@ -103,10 +113,9 @@ LRESULT ServerImpl::OnEndSystemSession(UINT uMsg,
                                        WPARAM wParam,
                                        LPARAM lParam,
                                        BOOL& bHandled) {
-  if (m_pRequestHandler) {
-    m_pRequestHandler->Finalize();
-    m_pRequestHandler = nullptr;
-  }
+  // The application finalizes Rime only after Run drains every worker. A
+  // cancelled end-session notification must not finalize a running handler.
+  if (wParam) Stop();
   return 0;
 }
 
@@ -114,6 +123,7 @@ LRESULT ServerImpl::OnCommand(UINT uMsg,
                               WPARAM wParam,
                               LPARAM lParam,
                               BOOL& bHandled) {
+  if (channel->Stopping()) return 0;
   UINT uID = LOWORD(wParam);
   switch (uID) {
     case ID_WEASELTRAY_ENABLE_ASCII:
@@ -161,6 +171,7 @@ int ServerImpl::Start() {
 int ServerImpl::Stop() {
   // DO NOT exit process or finalize here
   // Let WeaselServer handle this
+  channel->RequestStop();
   PostMessage(WM_QUIT);
   return 0;
 }
@@ -177,6 +188,7 @@ int ServerImpl::Run() {
   auto listener = [this](PipeMessage msg,
                          PipeServer::Connection& connection) -> DWORD {
     std::lock_guard guard(g_api_mutex);
+    if (channel->Stopping()) throw DWORD(ERROR_OPERATION_ABORTED);
     m_requestChannel = &connection;
     struct ResetChannel {
       PipeChannel<DWORD, PipeMessage>*& current;
@@ -184,12 +196,18 @@ int ServerImpl::Run() {
     } reset{m_requestChannel};
     return HandlePipeMessage(msg);
   };
-  pipeThread = std::make_unique<boost::thread>(
-      [this, listener]() { channel->Listen(listener); });
+  channel->Start(listener, [this] { Stop(); });
+  struct DrainOnExit {
+    PipeServer& server;
+    ~DrainOnExit() { server.Drain(); }
+  } drain{*channel};
 
   CMessageLoop theLoop;
   _Module.AddMessageLoop(&theLoop);
   int nRet = theLoop.Run();
+  // Keep the UI and handler alive while workers finish. Never hold the API
+  // mutex here: an active handler may be waiting for synchronous UI messages.
+  channel->Drain();
   _Module.RemoveMessageLoop();
   return nRet;
 }
@@ -411,53 +429,107 @@ DWORD ServerImpl::HandlePipeMessage(PipeMessage pipe_msg) {
 }
 
 PipeServer::PipeServer(std::wstring&& pn_cmd, SECURITY_ATTRIBUTES* s)
-    : PipeChannel(std::move(pn_cmd), s) {}
+    : PipeChannel(std::move(pn_cmd), s), security_(s),
+      stop_(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+  if (!stop_) throw DWORD(::GetLastError());
+}
 
-void PipeServer::Listen(ServerHandler const& handler) {
-  for (;;) {
-    HANDLE pipe = INVALID_HANDLE_VALUE;
-    try {
-      boost::this_thread::interruption_point();
-      pipe = _ConnectServerPipe(pname);
-      boost::thread th([handler, pipe, name = pname] {
-        _ProcessPipeThread(pipe, name, handler);
-      });
-    } catch (DWORD ex) {
-      _FinalizePipe(pipe);
-    } catch (...) {
-      // A failed worker/closure allocation must not leak the accepted handle.
-      _FinalizePipe(pipe);
-      throw;
+PipeServer::~PipeServer() {
+  Drain();
+  ::CloseHandle(stop_);
+}
+
+bool PipeServer::Stopping() const {
+  return ::WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0;
+}
+
+void PipeServer::RequestStop() {
+  ::SetEvent(stop_);
+}
+
+void PipeServer::Start(ServerHandler handler, std::function<void()> stopped) {
+  // This server instance has one run lifetime. Stop is deliberately sticky.
+  listener_ = std::thread([this, handler = std::move(handler), stopped = std::move(stopped)] {
+    Listen(handler);
+    // If resource exhaustion stops accepting, let the UI loop leave too.
+    // This callback's owner remains alive until Drain joins the listener.
+    stopped();
+  });
+}
+
+void PipeServer::Drain() {
+  RequestStop();
+  DrainPipeThread(listener_);
+  for (auto& worker : workers_) DrainPipeThread(worker->thread);
+  workers_.clear();
+}
+
+void PipeServer::ReapFinished() {
+  for (auto current = workers_.begin(); current != workers_.end();) {
+    if ((*current)->done.load(std::memory_order_acquire)) {
+      (*current)->thread.join();
+      current = workers_.erase(current);
+    } else {
+      ++current;
     }
-    boost::this_thread::interruption_point();
   }
 }
 
-PipeServer::ServerRunner PipeServer::GetServerRunner(
-    ServerHandler const& handler) {
-  return [handler, this]() { Listen(handler); };
+void PipeServer::Listen(ServerHandler const& handler) {
+  while (!Stopping()) {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    try {
+      ReapFinished();
+      pipe = ::CreateNamedPipeW(
+          pname.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+          PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+          PIPE_UNLIMITED_INSTANCES, static_cast<DWORD>(buff_size),
+          static_cast<DWORD>(buff_size), 0, security_);
+      if (pipe == INVALID_HANDLE_VALUE) throw DWORD(::GetLastError());
+      const auto accepted = CancellablePipeIo<>::Connect(pipe, stop_);
+      if (accepted.error != ERROR_SUCCESS) throw accepted.error;
+      if (Stopping()) throw DWORD(ERROR_OPERATION_ABORTED);
+
+      auto connection = std::make_shared<Connection>(pipe, stop_, std::wstring(pname));
+      pipe = INVALID_HANDLE_VALUE;
+      // Allocate/list the worker before creating a joinable thread. A failed
+      // allocation cannot destroy a temporary joinable thread or leak a pipe.
+      workers_.push_back(std::make_unique<Worker>());
+      Worker* worker = workers_.back().get();
+      try {
+        worker->thread = std::thread([this, handler, connection, worker] {
+          Process(*connection, stop_, handler);
+          worker->done.store(true, std::memory_order_release);
+        });
+      } catch (...) {
+        workers_.pop_back();
+        throw;
+      }
+    } catch (DWORD) {
+      _FinalizePipe(pipe);
+      // A persistent resource failure must not busy-spin the accept loop.
+      if (::WaitForSingleObject(stop_, 25) == WAIT_OBJECT_0) return;
+    } catch (...) {
+      _FinalizePipe(pipe);
+      RequestStop();
+      return;
+    }
+  }
 }
 
-void PipeServer::_ProcessPipeThread(HANDLE pipe,
-                                    const std::wstring& name,
-                                    ServerHandler const& handler) {
+void PipeServer::Process(Connection& connection, HANDLE stop,
+                         ServerHandler const& handler) {
   try {
-    Connection connection(pipe, std::wstring(name));
-    // After construction the connection owns cleanup, including exceptions.
-    pipe = INVALID_HANDLE_VALUE;
-    for (;;) {
+    while (::WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) {
       const Res msg = connection.Receive();
+      if (::WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return;
       const Msg response = handler(msg, connection);
-      // The Rime/UI handler has released g_api_mutex before potentially
-      // blocking on a slow client's pipe write/flush.
+      // Never replay after a handler may have applied a commit. Stop cancels
+      // transport only; an in-flight Rime/Lua handler must return normally.
       connection.Respond(response);
     }
   } catch (...) {
-    // Only constructor failure leaves ownership with this local raw handle.
-    if (pipe != INVALID_HANDLE_VALUE) {
-      DisconnectNamedPipe(pipe);
-      CloseHandle(pipe);
-    }
+    // Connection ownership survives until this worker releases its capture.
   }
 }
 
