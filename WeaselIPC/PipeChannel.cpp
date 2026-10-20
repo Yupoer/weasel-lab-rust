@@ -1,6 +1,9 @@
+#ifndef WEASEL_PIPECHANNEL_STANDALONE_TEST
 #include "stdafx.h"
+#endif
 
 #include <PipeChannel.h>
+#include <cstring>
 
 using namespace weasel;
 using namespace std;
@@ -33,7 +36,11 @@ PipeChannelBase::PipeChannelBase(PipeChannelBase&& r)
       buffer(std::move(r.buffer)),
       hpipe(r.hpipe),
       has_body(r.has_body),
-      sa(r.sa) {};
+      sa(r.sa) {
+  // The moved-from object must not close the transferred pipe handle.
+  r.hpipe = INVALID_HANDLE_VALUE;
+  r.has_body = false;
+}
 
 PipeChannelBase::~PipeChannelBase() {
   _FinalizePipe(hpipe);
@@ -58,7 +65,9 @@ HANDLE PipeChannelBase::_Connect(const wchar_t* name) {
     ::WaitNamedPipe(name, 500);
   DWORD mode = PIPE_READMODE_MESSAGE;
   if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL)) {
-    _ThrowLastError;
+    const DWORD error = ::GetLastError();
+    CloseHandle(pipe);
+    throw error;
   }
   return pipe;
 }
@@ -99,11 +108,17 @@ void PipeChannelBase::_FinalizePipe(HANDLE& p) {
 }
 
 void PipeChannelBase::_Receive(HANDLE pipe, LPVOID msg, size_t rec_len) {
-  DWORD lread;
+  DWORD lread = 0;
   BOOL success = ::ReadFile(pipe, msg, rec_len, &lread, NULL);
   if (!success) {
     _ThrowIfNot(ERROR_MORE_DATA);
+  }
+  // Never interpret a truncated command/response header as a valid message.
+  if (lread != rec_len) {
+    throw static_cast<DWORD>(ERROR_INVALID_DATA);
+  }
 
+  if (!success) {
     memset(buffer.get(), 0, buff_size);
     success = ::ReadFile(pipe, buffer.get(), buff_size, &lread, NULL);
     if (!success) {
@@ -118,8 +133,17 @@ HANDLE PipeChannelBase::_ConnectServerPipe(std::wstring& pn) {
       CreateNamedPipe(pn.c_str(), PIPE_ACCESS_DUPLEX,
                       PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                       PIPE_UNLIMITED_INSTANCES, buff_size, buff_size, 0, sa);
-  if (pipe == INVALID_HANDLE_VALUE || !::ConnectNamedPipe(pipe, NULL)) {
+  if (pipe == INVALID_HANDLE_VALUE) {
     _ThrowLastError;
+  }
+  if (!::ConnectNamedPipe(pipe, NULL)) {
+    const DWORD error = ::GetLastError();
+    // A client can connect between CreateNamedPipe and ConnectNamedPipe.
+    // ERROR_PIPE_CONNECTED is a successful connection, not a failed accept.
+    if (error != ERROR_PIPE_CONNECTED) {
+      CloseHandle(pipe);
+      throw error;
+    }
   }
   return pipe;
 }
