@@ -126,11 +126,10 @@ if %build_rime% == 0 (
   set build_weasel=1
 )))))
 
-rem quit WeaselServer.exe before building
+rem Local isolation: building must never stop the user's running IME.
+rem Do not invoke a server executable from output here: it can address the
+rem live server through per-user IPC even when this source tree is isolated.
 cd /d %WEASEL_ROOT%
-if exist output\weaselserver.exe (
-  output\weaselserver.exe /q
-)
 
 rem build booost
 if %build_boost% == 1 (
