@@ -119,7 +119,7 @@ class PipeChannel : public PipeChannelBase {
   }
 
  protected:
-  void _Send(HANDLE pipe, Msg& msg) {
+  void _Send(HANDLE pipe, Msg& msg, bool reconnect_on_error = true) {
     char* pbuff = buffer.get();
     DWORD lwritten = 0;
 
@@ -129,6 +129,12 @@ class PipeChannel : public PipeChannelBase {
     try {
       _WritePipe(pipe, data_sz, pbuff);
     } catch (...) {
+      // A server response must never reconnect to its own listener or replay
+      // an already applied request. The connection owner closes it instead.
+      if (!reconnect_on_error) {
+        ClearBufferStream();
+        throw;
+      }
       _Reconnect();
       _WritePipe(pipe, data_sz, pbuff);
     }

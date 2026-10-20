@@ -4,13 +4,14 @@
 #include <Windows.h>
 #include <resource.h>
 #include <WeaselUtility.h>
+#include <PipeConnection.h>
 
 namespace weasel {
 class PipeServer : public PipeChannel<DWORD, PipeMessage> {
  public:
   using ServerRunner = std::function<void()>;
-  using Respond = std::function<void(Msg)>;
-  using ServerHandler = std::function<void(PipeMessage, Respond)>;
+  using Connection = PipeConnection<DWORD, PipeMessage>;
+  using ServerHandler = std::function<DWORD(PipeMessage, Connection&)>;
 
   PipeServer(std::wstring&& pn_cmd, SECURITY_ATTRIBUTES* s);
 
@@ -20,7 +21,9 @@ class PipeServer : public PipeChannel<DWORD, PipeMessage> {
   ServerRunner GetServerRunner(ServerHandler const& handler);
 
  private:
-  void _ProcessPipeThread(HANDLE pipe, ServerHandler const& handler);
+  static void _ProcessPipeThread(HANDLE pipe,
+                                 const std::wstring& name,
+                                 ServerHandler const& handler);
 };
 }  // namespace weasel
 
@@ -171,12 +174,18 @@ int ServerImpl::Run() {
   // auto handler = boost::bind(&ServerImpl::HandlePipeMessage, this);
   // auto listener = boost::bind(&PipeServer::Listen, channel.get(), handler);
   //
-  auto listener = [this](PipeMessage msg, PipeServer::Respond resp) -> void {
+  auto listener = [this](PipeMessage msg,
+                         PipeServer::Connection& connection) -> DWORD {
     std::lock_guard guard(g_api_mutex);
-    HandlePipeMessage(msg, resp);
+    m_requestChannel = &connection;
+    struct ResetChannel {
+      PipeChannel<DWORD, PipeMessage>*& current;
+      ~ResetChannel() { current = nullptr; }
+    } reset{m_requestChannel};
+    return HandlePipeMessage(msg);
   };
   pipeThread = std::make_unique<boost::thread>(
-      [this, &listener]() { channel->Listen(listener); });
+      [this, listener]() { channel->Listen(listener); });
 
   CMessageLoop theLoop;
   _Module.AddMessageLoop(&theLoop);
@@ -197,9 +206,9 @@ DWORD ServerImpl::OnStartSession(WEASEL_IPC_COMMAND uMsg,
   if (!m_pRequestHandler)
     return 0;
   return m_pRequestHandler->AddSession(
-      reinterpret_cast<LPWSTR>(channel->ReceiveBuffer()),
+      reinterpret_cast<LPWSTR>(m_requestChannel->ReceiveBuffer()),
       [this](std::wstring& msg) -> bool {
-        *channel << msg;
+        *m_requestChannel << msg;
         return true;
       });
 }
@@ -219,7 +228,7 @@ DWORD ServerImpl::OnKeyEvent(WEASEL_IPC_COMMAND uMsg,
     return 0;
 
   auto eat = [this](std::wstring& msg) -> bool {
-    *channel << msg;
+    *m_requestChannel << msg;
     return true;
   };
   return m_pRequestHandler->ProcessKeyEvent(KeyEvent(wParam), lParam, eat);
@@ -337,7 +346,7 @@ DWORD ServerImpl::OnHighlightCandidateOnCurrentPage(WEASEL_IPC_COMMAND uMsg,
                                                     DWORD lParam) {
   if (m_pRequestHandler) {
     auto eat = [this](std::wstring& msg) -> bool {
-      *channel << msg;
+      *m_requestChannel << msg;
       return true;
     };
     m_pRequestHandler->HighlightCandidateOnCurrentPage(wParam, lParam, eat);
@@ -350,7 +359,7 @@ DWORD ServerImpl::OnChangePage(WEASEL_IPC_COMMAND uMsg,
                                DWORD lParam) {
   if (m_pRequestHandler) {
     auto eat = [this](std::wstring& msg) -> bool {
-      *channel << msg;
+      *m_requestChannel << msg;
       return true;
     };
     m_pRequestHandler->ChangePage(wParam, lParam, eat);
@@ -374,8 +383,7 @@ DWORD ServerImpl::OnChangePage(WEASEL_IPC_COMMAND uMsg,
   __result = _result;                     \
   }
 
-template <typename _Resp>
-void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
+DWORD ServerImpl::HandlePipeMessage(PipeMessage pipe_msg) {
   DWORD result;
 
   MAP_PIPE_MSG_HANDLE(pipe_msg.Msg, pipe_msg.wParam, pipe_msg.lParam)
@@ -399,7 +407,7 @@ void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
   PIPE_MSG_HANDLE(WEASEL_IPC_TRAY_COMMAND, OnCommand);
   END_MAP_PIPE_MSG_HANDLE(result);
 
-  resp(result);
+  return result;
 }
 
 PipeServer::PipeServer(std::wstring&& pn_cmd, SECURITY_ATTRIBUTES* s)
@@ -411,10 +419,15 @@ void PipeServer::Listen(ServerHandler const& handler) {
     try {
       boost::this_thread::interruption_point();
       pipe = _ConnectServerPipe(pname);
-      boost::thread th(
-          [&handler, pipe, this] { _ProcessPipeThread(pipe, handler); });
+      boost::thread th([handler, pipe, name = pname] {
+        _ProcessPipeThread(pipe, name, handler);
+      });
     } catch (DWORD ex) {
       _FinalizePipe(pipe);
+    } catch (...) {
+      // A failed worker/closure allocation must not leak the accepted handle.
+      _FinalizePipe(pipe);
+      throw;
     }
     boost::this_thread::interruption_point();
   }
@@ -422,18 +435,29 @@ void PipeServer::Listen(ServerHandler const& handler) {
 
 PipeServer::ServerRunner PipeServer::GetServerRunner(
     ServerHandler const& handler) {
-  return [&handler, this]() { Listen(handler); };
+  return [handler, this]() { Listen(handler); };
 }
 
-void PipeServer::_ProcessPipeThread(HANDLE pipe, ServerHandler const& handler) {
+void PipeServer::_ProcessPipeThread(HANDLE pipe,
+                                    const std::wstring& name,
+                                    ServerHandler const& handler) {
   try {
+    Connection connection(pipe, std::wstring(name));
+    // After construction the connection owns cleanup, including exceptions.
+    pipe = INVALID_HANDLE_VALUE;
     for (;;) {
-      Res msg;
-      _Receive(pipe, &msg, sizeof(msg));
-      handler(msg, [this, pipe](Msg resp) { _Send(pipe, resp); });
+      const Res msg = connection.Receive();
+      const Msg response = handler(msg, connection);
+      // The Rime/UI handler has released g_api_mutex before potentially
+      // blocking on a slow client's pipe write/flush.
+      connection.Respond(response);
     }
   } catch (...) {
-    _FinalizePipe(pipe);
+    // Only constructor failure leaves ownership with this local raw handle.
+    if (pipe != INVALID_HANDLE_VALUE) {
+      DisconnectNamedPipe(pipe);
+      CloseHandle(pipe);
+    }
   }
 }
 
