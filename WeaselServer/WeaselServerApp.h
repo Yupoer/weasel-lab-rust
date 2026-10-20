@@ -34,21 +34,11 @@ class WeaselServerApp {
   }
 
   static bool check_update() {
-    // when checked manually, show testing versions too
-    std::string feed_url = GetCustomResource("ManualUpdateFeedURL", "APPCAST");
-    std::wstring channel{};
-    auto ret = RegGetStringValue(HKEY_CURRENT_USER, L"Software\\Rime\\Weasel",
-                                 L"UpdateChannel", channel);
-    if (!ret && channel == L"testing") {
-      feed_url = GetCustomResource("TestingManualUpdateFeedURL", "APPCAST");
-    }
-    if (!feed_url.empty()) {
-      win_sparkle_set_appcast_url(feed_url.c_str());
-    }
-    win_sparkle_check_update_with_ui();
-    return true;
+    // Upstream installers have incompatible product identity and cannot update Lab.
+    MessageBoxW(NULL, L"Weasel Lab updates require a separately validated Lab package.",
+                L"Weasel Lab (Experimental)", MB_OK | MB_ICONINFORMATION);
+    return false;
   }
-
   static fs::path install_dir() {
     WCHAR exe_path[MAX_PATH] = {0};
     GetModuleFileNameW(GetModuleHandle(NULL), exe_path, _countof(exe_path));

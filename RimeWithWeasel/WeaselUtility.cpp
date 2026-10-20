@@ -1,35 +1,48 @@
 #include "stdafx.h"
 #include <filesystem>
 #include <string>
+#include <fstream>
+#include <WeaselLabIdentity.h>
+#include <stdexcept>
 #include <WeaselUtility.h>
 
-fs::path WeaselUserDataPath() {
-  WCHAR _path[MAX_PATH] = {0};
-  const WCHAR KEY[] = L"Software\\Rime\\Weasel";
-  HKEY hKey;
-  LSTATUS ret = RegOpenKey(HKEY_CURRENT_USER, KEY, &hKey);
-  if (ret == ERROR_SUCCESS) {
-    DWORD len = sizeof(_path);
-    DWORD type = 0;
-    DWORD data = 0;
-    ret =
-        RegQueryValueEx(hKey, L"RimeUserDir", NULL, &type, (LPBYTE)_path, &len);
-    RegCloseKey(hKey);
-    if (ret == ERROR_SUCCESS && type == REG_SZ && _path[0]) {
-      return fs::path(_path);
-    }
+namespace {
+fs::path RequireLabRoot(const fs::path& root) {
+  const auto marker = root / L".weasel-lab-owner";
+  for (fs::path current = marker; !current.empty();) {
+    const DWORD attributes = GetFileAttributesW(current.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      throw std::runtime_error("Weasel Lab data path cannot contain reparse points");
+    const auto parent = current.parent_path();
+    if (parent == current) break;
+    current = parent;
   }
-  // default location
-  ExpandEnvironmentStringsW(L"%AppData%\\Rime", _path, _countof(_path));
-  return fs::path(_path);
+  std::ifstream input(marker);
+  std::string owner;
+  if (!std::getline(input, owner) || owner != WEASEL_LAB_INSTALL_ID)
+    throw std::runtime_error("Weasel Lab data ownership marker missing or invalid");
+  return root;
+}
+}  // namespace
+
+fs::path WeaselUserDataPath() {
+  WCHAR path[MAX_PATH] = {0};
+  const DWORD count = ExpandEnvironmentStringsW(
+      L"%APPDATA%\\Rime-WeaselLab", path, _countof(path));
+  if (count == 0 || count > _countof(path) || wcschr(path, L'%'))
+    throw std::runtime_error("Cannot resolve independent Weasel Lab user data");
+  // Fixed independent root, with no legacy registry or default-path fallback.
+  return RequireLabRoot(fs::path(path));
 }
 
 fs::path WeaselSharedDataPath() {
-  wchar_t _path[MAX_PATH] = {0};
-  GetModuleFileNameW(NULL, _path, _countof(_path));
-  return fs::path(_path).remove_filename().append("data");
+  wchar_t path[MAX_PATH] = {0};
+  const DWORD count = GetModuleFileNameW(NULL, path, _countof(path));
+  if (count == 0 || count >= _countof(path))
+    throw std::runtime_error("Cannot resolve independent Weasel Lab shared data");
+  return RequireLabRoot(fs::path(path).remove_filename().append("data"));
 }
-
 std::string GetCustomResource(const char* name, const char* type) {
   const HINSTANCE module = 0;  // main executable
   HRSRC hRes = FindResourceA(module, name, type);

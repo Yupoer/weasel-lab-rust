@@ -144,7 +144,7 @@ HRESULT WeaselIME::UnregisterUIClass() {
 }
 
 LPCWSTR WeaselIME::GetUIClassName() {
-  return L"WeaselUIClass";
+  return L"WeaselLabUIClass";
 }
 
 LRESULT WINAPI WeaselIME::UIWndProc(HWND hWnd,

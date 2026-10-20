@@ -1,4 +1,5 @@
 target("WeaselSetup")
+  set_basename("WeaselLabSetup")
   set_kind("binary")
   add_files("./*.cpp")
   add_rules("add_rcfiles", "use_weaselconstants", "subwin")
@@ -28,6 +29,6 @@ target("WeaselSetup")
   end)
 
   after_build(function(target)
-      os.cp(path.join(target:targetdir(), "WeaselSetup.exe"), "$(projectdir)/output")
+      os.cp(path.join(target:targetdir(), "WeaselLabSetup.exe"), "$(projectdir)/output")
       os.cp(path.join(target:targetdir(), "WeaselSetup.pdb"), "$(projectdir)/output")
   end)
