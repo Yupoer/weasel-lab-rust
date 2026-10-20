@@ -1,4 +1,5 @@
 target("WeaselServer")
+  set_basename("WeaselLabServer")
   set_kind("binary")
   add_files("./*.cpp")
   add_rules("add_rcfiles", "subwin")
@@ -17,10 +18,10 @@ target("WeaselServer")
   end)
   after_build(function(target)
     if is_arch("x86") then
-      os.cp(path.join(target:targetdir(), "WeaselServer.exe"), "$(projectdir)/output/Win32")
+      os.cp(path.join(target:targetdir(), "WeaselLabServer.exe"), "$(projectdir)/output/Win32")
       os.cp(path.join(target:targetdir(), "WeaselServer.pdb"), "$(projectdir)/output/Win32")
     else
-      os.cp(path.join(target:targetdir(), "WeaselServer.exe"), "$(projectdir)/output")
+      os.cp(path.join(target:targetdir(), "WeaselLabServer.exe"), "$(projectdir)/output")
       os.cp(path.join(target:targetdir(), "WeaselServer.pdb"), "$(projectdir)/output")
     end
   end)

@@ -5,13 +5,13 @@ target("WeaselTSF")
   add_deps("WeaselIPC", "WeaselUI")
   local fname = ''
   if is_arch("x86") then
-    fname = "weasel.dll"
+    fname = "weasellab.dll"
   elseif is_arch("x64") then
-    fname = "weaselx64.dll"
+    fname = "weasellabx64.dll"
   elseif is_arch("arm") then
-    fname = "weaselARM.dll"
+    fname = "weasellabARM.dll"
   elseif is_arch("arm64") then
-    fname = "weaselARM64.dll"
+    fname = "weasellabARM64.dll"
   end
   set_filename(fname)
 

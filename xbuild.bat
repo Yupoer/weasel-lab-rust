@@ -121,10 +121,10 @@ if %build_commands% == 0 (
   set build_weasel=1
 ))))))
 rem 
-rem quit WeaselServer.exe before building
+rem quit WeaselLabServer.exe before building
 cd /d %WEASEL_ROOT%
-if exist output\weaselserver.exe (
-  output\weaselserver.exe /q
+if exist output\WeaselLabServer.exe (
+rem Removed: builds must not signal any running IME.
 )
 
 rem build booost
@@ -187,9 +187,9 @@ if %build_arm64% == 1 (
   if errorlevel 1 goto error
   popd
 
-  copy arm64x_wrapper\weaselARM64X.dll output
+  copy arm64x_wrapper\weasellabARM64X.dll output
   if errorlevel 1 goto error
-  copy arm64x_wrapper\weaselARM64X.ime output
+  copy arm64x_wrapper\weasellabARM64X.ime output
   if errorlevel 1 goto error
 )
 if %build_installer% == 1 (
