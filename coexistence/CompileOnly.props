@@ -7,6 +7,6 @@
       <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <AdditionalOptions>%(AdditionalOptions) /Z7 /Y-</AdditionalOptions>
     </ClCompile>
-    <Link><GenerateDebugInformation>false</GenerateDebugInformation></Link>
+    <Link><ImportLibrary Condition="'$(MSBuildProjectName)'=='WeaselIME'">$(OutDir)$(TargetName)-imm.lib</ImportLibrary><GenerateDebugInformation>false</GenerateDebugInformation><AdditionalLibraryDirectories>$(SolutionDir)lib64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories></Link>
   </ItemDefinitionGroup>
 </Project>
