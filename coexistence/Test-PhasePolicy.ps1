@@ -26,6 +26,17 @@ foreach($phase in @('Seed','Machine','Enable')){
   $specs[$phase]=New-LabPhaseSpec @args -Phase $phase
   $actor=if($phase -eq 'Machine'){$other}else{$sid};$admin=$phase -eq 'Machine'
   Check ($phase+' correct role accepts') (Assert-LabPhaseSpec -Spec $specs[$phase] -Manifest $manifest -Context $context -Seed $seed -Phase $phase -ActorSid $actor -IsAdmin $admin -ComputerName 'ALEX-SHEN' -CodeHashes $code -Now $now)
+  foreach($utc in @([string]$specs[$phase].expires_utc)){
+    $serialized=Clone $specs[$phase];$serialized.expires_utc=$utc
+    $decoded=$serialized|ConvertTo-Json -Depth 20|ConvertFrom-Json -DateKind String
+    Check ($phase+' serialized UTC remains exact string '+$utc) ($decoded.expires_utc -is [string] -and $decoded.expires_utc -ceq $utc)
+    Check ($phase+' serialized UTC accepts '+$utc) (Assert-LabPhaseSpec -Spec $decoded -Manifest $manifest -Context $context -Seed $seed -Phase $phase -ActorSid $actor -IsAdmin $admin -ComputerName 'ALEX-SHEN' -CodeHashes $code -Now $now)
+  }
+  foreach($invalid in @('2029-12-31T23:00:00Z','2030-01-01T09:00:00+08:00','2030-01-02T01:00:00Z')){
+    $serialized=Clone $specs[$phase];$serialized.expires_utc=$invalid
+    $decoded=$serialized|ConvertTo-Json -Depth 20|ConvertFrom-Json -DateKind String
+    Reject ($phase+' serialized expired/nonUTC/over24h refuses '+$invalid) {Assert-LabPhaseSpec -Spec $decoded -Manifest $manifest -Context $context -Seed $seed -Phase $phase -ActorSid $actor -IsAdmin $admin -ComputerName 'ALEX-SHEN' -CodeHashes $code -Now $now}
+  }
   Reject ($phase+' opposite privilege refuses') {Assert-LabPhaseSpec -Spec $specs[$phase] -Manifest $manifest -Context $context -Seed $seed -Phase $phase -ActorSid $actor -IsAdmin (-not $admin) -ComputerName 'ALEX-SHEN' -CodeHashes $code -Now $now}
   $bad=Clone $specs[$phase];$bad.arbitrary_command='unsafe'
   Reject ($phase+' extra command refuses') {Assert-LabPhaseSpec -Spec $bad -Manifest $manifest -Context $context -Seed $seed -Phase $phase -ActorSid $actor -IsAdmin $admin -ComputerName 'ALEX-SHEN' -CodeHashes $code -Now $now}
@@ -49,6 +60,7 @@ foreach($path in @('x64/weasellabx64.dll','WeaselLabServer.exe','rime.dll')){Che
 Check 'both frontend registry views use 64-bit backend root' (@($plans.Machine.operations|Where-Object {$_.kind -eq 'SetNewRegistryValue' -and $_.name -eq 'WeaselRoot' -and $_.value -ceq $context.install_root}).Count -eq 2)
 Check 'Enable only 0404 flags zero' ($plans.Enable.operations.Count -eq 3 -and $plans.Enable.operations[1].kind -eq 'EnableOwnProfile' -and $plans.Enable.operations[1].flags -eq 0 -and $plans.Enable.operations[1].profile.StartsWith('0404:'))
 $source=[IO.File]::ReadAllText([IO.Path]::Combine($PSScriptRoot,'LabPackage.psm1'))
+Check 'both exact action-spec JSON readers preserve date strings' ([regex]::Matches($source,'\$spec=\[Text.Encoding\]::UTF8.GetString\(\$bytes\)\|ConvertFrom-Json -DateKind String').Count -eq 2)
 Check 'all five native imports restrict System32' ([regex]::Matches($source,'\[DllImport\(').Count -eq 5 -and [regex]::Matches($source,'\[DefaultDllImportSearchPaths\(DllImportSearchPath.System32\)\] \[DllImport\(').Count -eq 5)
 foreach($op in $plans.Machine.operations|Where-Object kind -in @('CreateProtectedInstallRoot','CreateProtectedX86InstallRoot')){
   $sd=[Security.AccessControl.RawSecurityDescriptor]::new($op.sddl)
