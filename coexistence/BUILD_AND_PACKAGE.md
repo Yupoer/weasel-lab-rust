@@ -134,6 +134,13 @@ It does not install another PowerShell or port to Windows PowerShell 5.1. Instal
 may be invoked by the current exact reviewed tool action, but automatic uninstall
 is unavailable until a durable reviewed controller and safe active/default evidence
 are provided. Do not describe this trial as fully reversible or runtime-validated.
+That is an automatic-uninstaller limitation, not a reason to conflate an otherwise
+reviewable trial Install with an unsafe action. The separate
+[Lab-only manual return/removal plan](MANUAL_REMOVAL.md) documents user-controlled
+keyboard removal and sign-out, required post-removal default/profile/module/server
+and ownership evidence, and a separately approved manifest-scoped cleanup route.
+It does not enable the automatic Uninstall gate or execute cleanup. A one-time
+reviewed manual invocation need not create a persistent elevated cache entry.
 
 Before installation, the independent candidate user tree must be staged and
 audited from the verified dated backup. A marker alone does not audit Lua, absolute
