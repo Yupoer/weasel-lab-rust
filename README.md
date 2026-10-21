@@ -43,32 +43,62 @@ MSBuild WeaselServer\WeaselServer.vcxproj /p:Configuration=Release /p:Platform=x
 `rime.dll` 來自 librime 1.17.0，加上三個 commit（分支 `local/capslock-behavior`）：
 `9c924a4`、`78ba278`、`7089261`（可選的 Caps Lock 作業系統穿透政策）。該 repo 不在此處。
 
-## 安裝（手動，每台電腦）
+## 在其他電腦安裝
 
-> 尚未提供一鍵安裝檔。`installer\` 內的 NSIS 腳本與 `Build-LabRelease.ps1` **尚未實測**，請當作草稿。
+Release 內的 zip 是從已測試可用的那台電腦打包的（不含個人資料）。需要 Windows 10/11 64 位元，不需另裝 VC++ 執行庫。
 
-1. 以系統管理員身分把建置出的檔案放到 `C:\Program Files\WeaselLab\weasel-lab-0.17.4-lab1`：
-   `WeaselLabServer.exe`、`WeaselLabDeployer.exe`、`WeaselLabSetup.exe`、`rime.dll`、`WinSparkle.dll`、
-   `start_service.bat`、`x64\weasellabx64.dll`、`data\`（共用資料與標記檔）。
-   x86 的 `weasellab.dll` 放到 `C:\Program Files (x86)\WeaselLab\weasel-lab-0.17.4-lab1\x86`。
-2. 建立 `%APPDATA%\Rime-WeaselLab`，放入方案、字典、`lua`、`*.custom.yaml` 與 `.weasel-lab-owner`。
-   **必須在一般的桌面程式（如 PowerShell／檔案總管）中建立。** 從 MSIX 套件程式（如 Codex、Microsoft Store 版 Python）建立的資料夾會被重導向到套件目錄，後端看不到，錯誤為 `ownership marker stage=ancestor-attributes error=2`。
-3. 以系統管理員執行 `WeaselLabSetup.exe /t` 註冊輸入法。
-4. 以一般使用者執行 `WeaselLabDeployer.exe /deploy`，完成後執行 `WeaselLabServer.exe`。
-   PowerShell 5.1 的 `Start-Process` 會吃掉這些程式的參數，請用 `cmd /c` 或 `Invoke-CimMethod Win32_Process -MethodName Create`。
-5. 在 Windows 設定的語言與輸入法中選擇「小狼毫 Lab」。
+1. 如果電腦上有舊版小狼毫，**先自行移除**（「設定 → 應用程式」解除安裝，建議重開機）。Lab 的 CLSID、檔名、登錄檔、資料夾都與原版分開，不移除也不會互相覆蓋，但兩個輸入法會同時出現在清單裡。
+2. 從 Release 下載 `weasel-lab-0.17.4-lab1-win64.zip`（private repo，需登入；也可用 `gh release download`），核對旁邊的 `.sha256`，解壓縮。
+3. 在**一般（非系統管理員）**的 PowerShell 視窗執行：
 
-學習記錄（`*.userdb`）是個人資料，不在 repo 中；要帶到新電腦請用小狼毫的「用戶資料同步」。
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\weasel-lab-0.17.4-lab1\install.ps1
+   ```
+
+   過程會跳一次 UAC。腳本會：安裝程式到 `C:\Program Files\WeaselLab\weasel-lab-0.17.4-lab1`、註冊 64/32 位元輸入法、建立 `%APPDATA%\Rime-WeaselLab`（已存在則保留）、加入鍵盤清單並設為預設輸入法、部署方案、啟動後端。
+   不想改預設輸入法加 `-NoDefault`。
+4. **登出再登入一次**，按 Win+Space 選「小狼毫 (Weasel Lab)」。
+
+重跑一次 `install.ps1` 是安全的（升級／修復）：相同的檔案不動，使用者資料與學習記錄保留。
+PowerShell 5.1 的 `Start-Process` 會吃掉這些程式的參數，腳本已用 CreateProcess 處理；手動操作請用 `cmd /c`。
+
+### 資料夾必須在一般桌面程式中建立
+
+`%APPDATA%\Rime-WeaselLab` 必須由一般桌面程式（PowerShell、檔案總管）建立。從 MSIX 套件程式（Codex、Microsoft Store 版 Python）建立的資料夾會被重導向到套件目錄，後端看不到，錯誤為 `ownership marker stage=ancestor-attributes error=2`。
+
+### 帶入你的方案與設定（Release 不含）
+
+zip 只有小狼毫標準方案（朙月拼音、注音、倉頡、筆畫、地球拼音）。洋蔥注音 mixin 與 `*.custom.yaml` 等個人設定**不在 repo 或 Release 中**。要帶到新電腦：
+
+1. 把主電腦 `%APPDATA%\Rime-WeaselLab` 整個複製到新電腦對應位置，**排除** `build\`、`*.userdb`、`trash\`、`sync\`（保留 `.weasel-lab-owner`）。
+2. 執行 `C:\Program Files\WeaselLab\weasel-lab-0.17.4-lab1\WeaselLabDeployer.exe /deploy` 重新部署。
+3. 學習記錄用小狼毫的「用戶資料同步」帶過去。
 
 ## 移除
 
+「設定 → 應用程式 → Weasel Lab」解除安裝，或在一般 PowerShell 執行：
+
 ```powershell
-WeaselLabServer.exe /q
-WeaselLabSetup.exe /u        # 系統管理員
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\WeaselLab\weasel-lab-0.17.4-lab1\uninstall.ps1"
 ```
 
-再刪除程式目錄。使用者資料夾保留，除非確定不再需要。
+會跳一次 UAC，移除程式與輸入法註冊；正在使用中的檔案會在重開機後刪除。`%APPDATA%\Rime-WeaselLab`（含學習記錄）一律保留。
 
+## 重新打包 Release
+
+在已安裝並測試過的電腦上：
+
+```powershell
+.\installer\New-LabRelease.ps1 -OutDir <新的空資料夾>
+gh release create <tag> <zip> <zip>.sha256 --repo Yupoer/weasel-lab
+```
+
+打包腳本會檢查 x64／x86 架構，並拒絕含 `*.userdb`、`*.custom.yaml` 或連結檔的內容。
+
+## 已實測與未實測
+
+- 實測（Windows 11，同一台電腦）：zip 解壓縮與檔案雜湊驗證、乾跑、重新安裝（登錄與後端版本與安裝前一致）、全新使用者資料夾的建立與方案部署。
+- **未實測**：在一台從未裝過 Lab 的電腦完整安裝、Windows 10、`uninstall.ps1`、64 位元以外的環境（ARM64 不支援）。第一次在新電腦安裝時請留意 UAC 與 `%TEMP%\weasel-lab-install.log`。
 ---
 ﻿【小狼毫】輸入法
 ================
