@@ -242,12 +242,17 @@ bool WeaselTSF::_EnsureServerConnected() {
       HANDLE hMutex = CreateMutex(NULL, TRUE, L"WeaselLabDeployerExclusiveMutex");
       if (!m_client.Echo() && GetLastError() != ERROR_ALREADY_EXISTS) {
         std::wstring dir = _GetRootDir();
-        std::thread th([dir, this]() {
+        if (dir.empty()) {
+          if (hMutex) CloseHandle(hMutex);
+          retry = 0;
+          return false;
+        }
+        // Never capture the TSF object in a detached worker: it may be
+        // deactivated/destroyed before startup finishes. The next normal TSF
+        // callback reconnects on its own thread through _EnsureServerConnected.
+        std::thread th([dir]() {
           ShellExecuteW(NULL, L"open", (dir + L"\\start_service.bat").c_str(),
                         NULL, dir.c_str(), SW_HIDE);
-          // wait 500ms, then reconnect
-          std::this_thread::sleep_for(std::chrono::milliseconds(500));
-          _Reconnect();
         });
         th.detach();
       }

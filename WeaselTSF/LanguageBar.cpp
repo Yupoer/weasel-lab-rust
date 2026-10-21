@@ -6,6 +6,7 @@
 #include "LanguageBar.h"
 #include "CandidateList.h"
 #include <WeaselUtility.h>
+#include <WeaselLabPaths.h>
 
 static const DWORD LANGBARITEMSINK_COOKIE = 0x42424242;
 
@@ -35,13 +36,8 @@ static void HMENU2ITfMenu(HMENU hMenu, ITfMenu* pTfMenu) {
 }
 
 static LPCWSTR GetWeaselRegName() {
-  LPCWSTR WEASEL_REG_NAME_;
-  if (is_wow64())
-    WEASEL_REG_NAME_ = L"Software\\WOW6432Node\\WeaselLab\\Frontend";
-  else
-    WEASEL_REG_NAME_ = L"Software\\WeaselLab\\Frontend";
-
-  return WEASEL_REG_NAME_;
+  // Windows selects this module's native registry view. Installer owns both.
+  return L"Software\\WeaselLab\\Frontend";
 }
 
 static bool open(const std::wstring& path) {
@@ -295,7 +291,7 @@ void CLangBarItemButton::SetLangbarStatus(DWORD dwStatus, BOOL fSet) {
 std::wstring WeaselTSF::_GetRootDir() {
   std::wstring dir{};
   RegGetStringValue(HKEY_LOCAL_MACHINE, GetWeaselRegName(), L"WeaselRoot", dir);
-  return dir;
+  return IsOwnedLabInstallDirectory(fs::path(dir)) ? dir : L"";
 }
 
 void WeaselTSF::_HandleLangBarMenuSelect(UINT wID) {
@@ -303,8 +299,8 @@ void WeaselTSF::_HandleLangBarMenuSelect(UINT wID) {
   switch (wID) {
     case ID_WEASELTRAY_RERUN_SERVICE:
     case ID_WEASELTRAY_INSTALLDIR:
-      if (RegGetStringValue(HKEY_LOCAL_MACHINE, GetWeaselRegName(),
-                            L"WeaselRoot", dir) == ERROR_SUCCESS) {
+      dir = _GetRootDir();
+      if (!dir.empty()) {
         if (wID == ID_WEASELTRAY_RERUN_SERVICE) {
           std::thread th([dir]() {
             ShellExecuteW(NULL, L"open", (dir + L"\\start_service.bat").c_str(),
@@ -316,13 +312,7 @@ void WeaselTSF::_HandleLangBarMenuSelect(UINT wID) {
       }
       break;
     case ID_WEASELTRAY_USERCONFIG:
-      if (FAILED(RegGetStringValue(HKEY_CURRENT_USER, L"Software\\WeaselLab\\Frontend",
-                                   L"RimeUserDir", dir)) ||
-          dir.empty()) {
-        WCHAR _path[MAX_PATH] = {0};
-        ExpandEnvironmentStringsW(L"%AppData%\\Rime", _path, _countof(_path));
-        dir = std::wstring(_path);
-      }
+      dir = GetOwnedLabUserDirectory();
       if (!dir.empty() && fs::exists(dir))
         explore(dir);
       else
