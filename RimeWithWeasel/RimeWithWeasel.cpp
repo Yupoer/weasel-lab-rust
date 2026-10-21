@@ -311,6 +311,25 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
   if (m_disabled)
     return FALSE;
   RimeSessionId session_id = to_session_id(ipc_id);
+  // Weasel Lab: Caps Lock never leaves Chinese input. A Caps press returns the
+  // session to Chinese mode while the frontend still lets Windows toggle Caps.
+  if (keyEvent.keycode == ibus::Caps_Lock) {
+    if (!(keyEvent.mask & ibus::RELEASE_MASK))
+      rime_api->set_option(session_id, "ascii_mode", False);
+    _Respond(ipc_id, eat);
+    _UpdateUI(ipc_id);
+    m_active_session = ipc_id;
+    return FALSE;
+  }
+  // Hide the Caps state from Rime so editing keys (Return, BackSpace, ...)
+  // match their bindings and letters reach the speller as without Caps.
+  if (keyEvent.mask & ibus::LOCK_MASK) {
+    keyEvent.mask &= ~ibus::LOCK_MASK;
+    if (keyEvent.keycode >= 'A' && keyEvent.keycode <= 'Z')
+      keyEvent.keycode += 'a' - 'A';
+    else if (keyEvent.keycode >= 'a' && keyEvent.keycode <= 'z')
+      keyEvent.keycode -= 'a' - 'A';
+  }
   Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
                                        expand_ibus_modifier(keyEvent.mask));
   // vim_mode when keydown only
