@@ -52,6 +52,14 @@ Check 'TSF user settings has fixed owned Lab data only' ($languageBar.Contains('
 Check 'TSF install directory ownership checked before use' ($languageBar.Contains('IsOwnedLabInstallDirectory(fs::path(dir))') -and $languageBar.Contains('dir = _GetRootDir();') -and -not $languageBar.Contains('WOW6432Node'))
 Check 'TSF empty root cannot start a relative script' ((Source 'WeaselTSF\WeaselTSF.cpp').Contains('if (dir.empty()) {'))
 Check 'detached startup does not capture TSF lifetime' (-not (Source 'WeaselTSF\WeaselTSF.cpp').Contains('std::thread th([dir, this]'))
+Check 'TSF startup has no detached DLL worker' (-not (Source 'WeaselTSF\WeaselTSF.cpp').Contains('.detach()') -and -not $languageBar.Contains('.detach()'))
+$launch=Source 'include\WeaselLabLaunch.h'
+Check 'startup worker holds and atomically releases DLL reference' ($launch.Contains('GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS') -and $launch.Contains('FreeLibraryAndExitThread(module, status);'))
+Check 'startup concurrency gate has an independent identity' ($launch.Contains('L"Local\\WeaselLabStartupGate"') -and $identity.startup_gate -eq 'Local\WeaselLabStartupGate')
+$paths=Source 'include\WeaselLabPaths.h'
+Check 'local drive guard precedes filesystem access' ($paths.IndexOf('drive.size() != 2') -lt $paths.IndexOf('GetFileAttributesW'))
+$installGuard=$paths.Substring($paths.IndexOf('inline bool IsOwnedLabInstallDirectory'))
+Check 'empty and basename rejection precedes install filesystem access' ($installGuard.IndexOf('root.empty()') -lt $installGuard.IndexOf('GetFileAttributesW') -and $installGuard.IndexOf('root.filename()') -lt $installGuard.IndexOf('GetFileAttributesW'))
 foreach($p in @('WeaselIME\WeaselIME.rc','WeaselTSF\WeaselTSF.rc','WeaselServer\WeaselServer.rc','WeaselSetup\WeaselSetup.rc')){$b=[IO.File]::ReadAllBytes([IO.Path]::Combine($root,$p));Check ($p+' keeps UTF16 resource encoding') ($b[0] -eq 255 -and $b[1] -eq 254)}
 $oldRegistrySites=0;$oldExeSites=0
 foreach($p in @(& git -C $root ls-files)){

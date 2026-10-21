@@ -8,6 +8,8 @@
 // No creation, canonicalization through links, original-product fallback or IPC.
 inline bool IsOwnedLabDirectory(const std::filesystem::path& root) {
   if (root.empty() || !root.is_absolute()) return false;
+  const auto drive = root.root_name().wstring();
+  if (drive.size() != 2 || drive[1] != L':') return false;
   const auto normalized = root.lexically_normal();
   for (auto current = normalized; !current.empty();) {
     const auto attributes = GetFileAttributesW(current.c_str());
@@ -28,13 +30,14 @@ inline bool IsOwnedLabDirectory(const std::filesystem::path& root) {
 }
 
 inline bool IsOwnedLabInstallDirectory(const std::filesystem::path& root) {
+  // Reject empty/relative/UNC/wrong-product roots before any filesystem access.
+  if (root.empty() || !root.is_absolute() ||
+      root.filename() != L"weasel-lab-0.17.4-lab1" ||
+      root.parent_path().filename() != L"WeaselLab" ||
+      !IsOwnedLabDirectory(root / L"data")) return false;
   const auto server = root / L"WeaselLabServer.exe";
   const auto attributes = GetFileAttributesW(server.c_str());
-  return !root.empty() && root.is_absolute() &&
-         root.filename() == L"weasel-lab-0.17.4-lab1" &&
-         root.parent_path().filename() == L"WeaselLab" &&
-         IsOwnedLabDirectory(root / L"data") &&
-         attributes != INVALID_FILE_ATTRIBUTES &&
+  return attributes != INVALID_FILE_ATTRIBUTES &&
          !(attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
 }
 

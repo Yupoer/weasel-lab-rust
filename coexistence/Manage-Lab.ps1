@@ -16,9 +16,8 @@ if($Action -in @('PlanInstall','Install')){
   else{New-LabPlan -Manifest $manifest -Context $context -Action Install|ConvertTo-Json -Depth 12}
 }else{
   Assert-LabNoReparse $context.install_root
-  $receipt=[IO.File]::ReadAllText((Get-LabPath $context.install_root '.weasel-lab-install.json'))|ConvertFrom-Json
+  $receipt=Get-LabOwnedReceipt -Root $context.install_root
   $manifest=$receipt.manifest
-  $null=Test-LabPayload -Manifest $manifest -Root $context.install_root -Installed
   if($Action -eq 'Uninstall'){Invoke-LabPlan -Manifest $manifest -PayloadRoot $context.install_root -Action Uninstall}
   else{New-LabPlan -Manifest $manifest -Context $context -Action Uninstall|ConvertTo-Json -Depth 12}
 }

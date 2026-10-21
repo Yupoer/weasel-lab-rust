@@ -7,6 +7,9 @@ $script:Profile='{4B15104A-50FE-4180-869A-73A46F958F28}'
 # can turn this on. Leave false until VM install/uninstall validation and the exact
 # execution safety approval have been completed and the resulting change reviewed.
 $script:ReviewedRuntimeAdapterEnabled=$false
+# A real active/default-profile query still requires source implementation and
+# VM validation. Even a future general adapter approval cannot bypass this gate.
+$script:ReviewedUninstallProfileGuardEnabled=$false
 
 function Get-LabHash([byte[]]$Bytes){
   $sha=[Security.Cryptography.SHA256]::Create()
@@ -48,6 +51,34 @@ function Assert-LabManifest($Manifest){
 }
 function Assert-LabRuntimeGate {
   if(-not $script:ReviewedRuntimeAdapterEnabled){throw 'BLOCKED: installer runtime adapter has not passed VM validation and exact safety approval'}
+}
+function Assert-LabUninstallProfileGate {
+  if(-not $script:ReviewedUninstallProfileGuardEnabled){throw 'BLOCKED: active/default Lab profile detection is not validated; no automatic profile/default switch is permitted'}
+}
+function Get-LabManifestDigest($Manifest){
+  Get-LabHash ([Text.Encoding]::UTF8.GetBytes(($Manifest|ConvertTo-Json -Depth 12 -Compress)))
+}
+function Get-LabOwnedReceipt {
+  param([Parameter(Mandatory)][string]$Root)
+  Assert-LabNoReparse $Root
+  $receiptPath=Get-LabPath $Root '.weasel-lab-install.json'
+  Assert-LabNoReparse $receiptPath
+  if(-not [IO.File]::Exists($receiptPath)){throw 'Installation receipt missing'}
+  $receipt=[IO.File]::ReadAllText($receiptPath)|ConvertFrom-Json
+  $null=Assert-LabManifest $receipt.manifest
+  $digest=Get-LabManifestDigest $receipt.manifest
+  if($receipt.installation_identity -cne $script:InstallId -or $receipt.manifest_sha256 -cne $digest){throw 'Installation receipt ownership/digest mismatch'}
+  if($receipt.status -notin @('installing','complete','uninstalling')){throw 'Unknown installation receipt status'}
+  $pendingPath=Get-LabPath $Root '.weasel-lab-install.next.json'
+  Assert-LabNoReparse $pendingPath
+  if([IO.File]::Exists($pendingPath)){
+    $pending=[IO.File]::ReadAllText($pendingPath)|ConvertFrom-Json
+    if($pending.installation_identity -cne $script:InstallId -or $pending.manifest_sha256 -cne $digest -or (Get-LabManifestDigest $pending.manifest) -cne $digest){throw 'Pending receipt ownership/digest mismatch'}
+  }
+  # This same public preflight is used by the controller and native adapter.
+  # Only a validated, explicitly incomplete receipt permits missing owned files.
+  $null=Test-LabPayload -Manifest $receipt.manifest -Root $Root -Installed -AllowMissing:($receipt.status -ne 'complete')
+  $receipt
 }
 function Get-LabNativeContext {
   if(-not [Environment]::Is64BitOperatingSystem -or -not [Environment]::Is64BitProcess -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64' -or $PSVersionTable.PSVersion.Major -lt 7){throw 'Use PowerShell 7 x64 on x64 Windows; other architectures/hosts are not validated'}
@@ -109,6 +140,7 @@ function Invoke-LabPlan {
   param([Parameter(Mandatory)]$Manifest,[Parameter(Mandatory)][string]$PayloadRoot,[ValidateSet('Install','Uninstall')][string]$Action='Install')
   # Check gate before any enumeration, compilation, process start or mutation.
   Assert-LabRuntimeGate
+  if($Action -eq 'Uninstall'){Assert-LabUninstallProfileGate}
   $context=Get-LabNativeContext
   $plan=New-LabPlan -Manifest $Manifest -Context $context -Action $Action
   Invoke-LabNativeAdapter -Manifest $Manifest -PayloadRoot $PayloadRoot -Plan $plan -Context $context
@@ -118,11 +150,11 @@ function Invoke-LabPlan {
 # exercise policy; they do not call this native adapter or load any IME code.
 function Invoke-LabNativeAdapter($Manifest,[string]$PayloadRoot,$Plan,$Context){
   if(-not $script:ReviewedRuntimeAdapterEnabled){throw 'Runtime adapter disabled'}
+  if($Plan.action -eq 'Uninstall'){Assert-LabUninstallProfileGate}
   $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
   if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Explicitly approved elevated controller required; no implicit UAC relaunch'}
   Assert-LabNoReparse $Context.install_root;Assert-LabNoReparse $Context.user_root
-  $manifestJson=$Manifest|ConvertTo-Json -Depth 12 -Compress
-  $manifestHash=Get-LabHash ([Text.Encoding]::UTF8.GetBytes($manifestJson))
+  $manifestHash=Get-LabManifestDigest $Manifest
   $receiptPath=Get-LabPath $Context.install_root '.weasel-lab-install.json'
   $nextReceiptPath=Get-LabPath $Context.install_root '.weasel-lab-install.next.json'
   $receipt=@{installation_identity=$script:InstallId;manifest_sha256=$manifestHash;manifest=$Manifest;status='installing';completed_operations=@();last_error=$null}
@@ -136,11 +168,8 @@ function Invoke-LabNativeAdapter($Manifest,[string]$PayloadRoot,$Plan,$Context){
     # This installer never reads the old live user database or makes its own copy.
     if(-not [IO.File]::Exists((Get-LabPath $Context.user_root '.weasel-lab-owner')) -or [IO.File]::ReadAllText((Get-LabPath $Context.user_root '.weasel-lab-owner')).Trim() -cne $script:InstallId){throw 'Independent, reviewed Lab seed is required before installation'}
   }else{
-    if(-not [IO.File]::Exists($receiptPath)){throw 'Installation receipt missing'}
-    $receipt=[IO.File]::ReadAllText($receiptPath)|ConvertFrom-Json
-    if($receipt.installation_identity -cne $script:InstallId -or $receipt.manifest_sha256 -cne $manifestHash){throw 'Installation receipt ownership mismatch'}
-    if([IO.File]::Exists($nextReceiptPath)){$next=[IO.File]::ReadAllText($nextReceiptPath)|ConvertFrom-Json;if($next.installation_identity -cne $script:InstallId -or $next.manifest_sha256 -cne $manifestHash){throw 'Pending receipt ownership mismatch'}}
-    $null=Test-LabPayload -Manifest $Manifest -Root $Context.install_root -Installed -AllowMissing:($receipt.status -ne 'complete')
+    $receipt=Get-LabOwnedReceipt -Root $Context.install_root
+    if($receipt.manifest_sha256 -cne $manifestHash){throw 'Caller manifest does not match owned receipt'}
   }
   # Refuse duplicate or foreign COM/profile ownership before any copy/write.
   $registered=@{x86=$false;x64=$false}
@@ -225,4 +254,4 @@ function Invoke-LabNativeAdapter($Manifest,[string]$PayloadRoot,$Plan,$Context){
     }
   }
 }
-Export-ModuleMember -Function Get-LabHash,Get-LabPath,Assert-LabNoReparse,Assert-LabManifest,Assert-LabRuntimeGate,Get-LabNativeContext,New-LabPlan,Test-LabPayload,Invoke-LabPlan
+Export-ModuleMember -Function Get-LabHash,Get-LabPath,Assert-LabNoReparse,Assert-LabManifest,Assert-LabRuntimeGate,Assert-LabUninstallProfileGate,Get-LabManifestDigest,Get-LabOwnedReceipt,Get-LabNativeContext,New-LabPlan,Test-LabPayload,Invoke-LabPlan
