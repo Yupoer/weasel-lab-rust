@@ -18,6 +18,7 @@ struct State {
   DWORD error = 0, open_error = 0, write_error = 0, write_elapsed = 0, open_elapsed = 0, event_elapsed = 0;
   DWORD write_bytes = MAXDWORD, wake = WAIT_TIMEOUT, waited = 0;
   int opens = 0, writes = 0, waits = 0, cancels = 0, completes = 0, pipe_closes = 0;
+  bool immediate_more_data = false; DWORD immediate_bytes = 0;
   std::deque<Read> reads;
   std::vector<DWORD> capacities;
   std::vector<std::string> order;
@@ -39,6 +40,12 @@ struct Api {
   }
   static void Cancel(HANDLE, OVERLAPPED*) { ++s.cancels; s.order.push_back("cancel"); s.error = ERROR_NOT_FOUND; }
   static BOOL Complete(HANDLE, OVERLAPPED*, DWORD* bytes, BOOL wait) {
+    if (s.immediate_more_data) {
+      // Immediate partial message: length is only in the completed OVERLAPPED.
+      Check(wait == FALSE, "immediate more-data completion waited");
+      s.immediate_more_data = false; *bytes = s.immediate_bytes; s.error = ERROR_MORE_DATA;
+      return FALSE;
+    }
     ++s.completes;
     Check((wait != FALSE) == (s.wake != WAIT_OBJECT_0 + 1), "wrong completion wait mode");
     s.order.push_back("complete"); *bytes = 4; return TRUE;
@@ -56,6 +63,10 @@ struct Api {
     if (s.reads.empty()) { *bytes = 0; s.error = ERROR_IO_PENDING; return FALSE; }
     auto read = s.reads.front(); s.reads.pop_front(); s.now += read.elapsed;
     *bytes = read.bytes; s.error = read.error;
+    if (read.error == ERROR_MORE_DATA) {
+      // Win32 does not fill *bytes for an immediate overlapped ERROR_MORE_DATA.
+      *bytes = 0; s.immediate_more_data = true; s.immediate_bytes = read.bytes;
+    }
     Check(read.data.size() <= capacity, "fake fixture exceeded read capacity");
     if (!read.data.empty()) std::memcpy(data, read.data.data(), read.data.size());
     return read.error == ERROR_SUCCESS;
