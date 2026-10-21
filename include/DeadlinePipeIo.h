@@ -62,6 +62,12 @@ class DeadlinePipeIo {
     DWORD bytes = 0;
     if (start(&operation.value, &bytes)) return {bytes, ERROR_SUCCESS};
     const DWORD error = Api::Error();
+    if (error == ERROR_MORE_DATA) {
+      // An overlapped ReadFile that completes immediately with a partial
+      // message leaves *bytes unset; only the OVERLAPPED holds the length.
+      Api::Complete(pipe, &operation.value, &bytes, FALSE);
+      return {bytes, ERROR_MORE_DATA};
+    }
     if (error != ERROR_IO_PENDING) return {bytes, error};
     const DWORD wake = Api::WaitReady(stop, operation.value.hEvent, deadline.Remaining());
     if (wake != WAIT_OBJECT_0 + 1) {

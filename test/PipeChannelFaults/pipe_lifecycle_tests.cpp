@@ -116,10 +116,15 @@ void WaitErrorStillDrains() {
   Check(state.cancels == 1 && state.waited_for_completion, "wait failure leaked pending I/O");
 }
 void ImmediateMoreData() {
-  Reset(); state.start_error = ERROR_MORE_DATA; state.start_bytes = 12;
+  // Win32: an immediate overlapped ERROR_MORE_DATA leaves *bytes at 0; the
+  // completed OVERLAPPED (GetOverlappedResult) reports the header length.
+  Reset(); state.start_error = ERROR_MORE_DATA; state.start_bytes = 0;
+  state.completed = FALSE; state.complete_error = ERROR_MORE_DATA;
+  state.complete_bytes = 12;
   const auto result = Read();
   Check(result.error == ERROR_MORE_DATA && result.bytes == 12, "header remainder status lost");
-  Check(state.completions == 0, "nonpending more-data result awaited");
+  Check(state.waits == 0 && state.completions == 1 && !state.waited_for_completion,
+        "immediate more-data length not taken from completed operation");
 }
 void PendingMoreData() {
   Reset(); state.completed = FALSE; state.complete_error = ERROR_MORE_DATA;
