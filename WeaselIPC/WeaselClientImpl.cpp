@@ -1,6 +1,7 @@
 ﻿#include "stdafx.h"
 #include "WeaselClientImpl.h"
 #include <StringAlgorithm.hpp>
+#include <SessionPipeRequest.h>
 
 using namespace weasel;
 
@@ -42,13 +43,16 @@ void ClientImpl::_InitializeClientInfo() {
 }
 
 bool ClientImpl::Connect(ServerLauncher const& launcher) {
-  return channel.Connect();
+  const bool connected = channel.Connect();
+  if (!connected) session_id = 0;
+  return connected;
 }
 
 void ClientImpl::Disconnect() {
   if (_Active())
     EndSession();
   channel.Disconnect();
+  session_id = 0;
 }
 
 void ClientImpl::ShutdownServer() {
@@ -199,16 +203,11 @@ bool ClientImpl::_WriteClientInfo() {
 LRESULT ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
                                  DWORD wParam,
                                  DWORD lParam) {
-  try {
-    PipeMessage req{Msg, wParam, lParam};
-    const bool management = Msg == WEASEL_IPC_START_SESSION ||
-        Msg == WEASEL_IPC_START_MAINTENANCE || Msg == WEASEL_IPC_END_MAINTENANCE ||
-        Msg == WEASEL_IPC_SHUTDOWN_SERVER;
-    return channel.Transact(req, management);
-  } catch (DWORD /* ex */) {
-    session_id = 0;
-    return 0;
-  }
+  PipeMessage req{Msg, wParam, lParam};
+  const bool management = Msg == WEASEL_IPC_START_SESSION ||
+      Msg == WEASEL_IPC_START_MAINTENANCE || Msg == WEASEL_IPC_END_MAINTENANCE ||
+      Msg == WEASEL_IPC_SHUTDOWN_SERVER;
+  return TrySessionPipeRequest(channel, session_id, req, management);
 }
 
 Client::Client() : m_pImpl(new ClientImpl()) {}
