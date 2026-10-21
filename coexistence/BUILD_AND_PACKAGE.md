@@ -66,12 +66,32 @@ the intended Caps engine build; the builder is not a substitute for those checks
 
 ## Installer/uninstaller ownership
 
-`Manage-Lab.ps1` defaults to a read-only plan. `LabPackage.psm1` has a source-level
-`ReviewedRuntimeAdapterEnabled = false` gate. Arguments, environment variables,
-registry keys and receipts cannot enable it. The old Setup/NSIS/upgrade/download
-entry points retain their independent gates. Do not flip any gate merely because
-the user wants eventual installation. First review exact hashes/effects and obtain
-the necessary action-time safety approval for the intended isolated test context.
+`Manage-Lab.ps1` defaults to a read-only plan. The runtime adapter is closed by
+default. `Invoke-LabPlan` may open only its current invocation after validating a
+separately reviewed exact action specification and its externally approved SHA256.
+No generic enable flag, environment variable, registry key or receipt authorizes
+an action. The old Setup/NSIS/upgrade/download entry points retain independent gates.
+
+The narrow trial workflow is concrete: stage the final pinned package and separate
+candidate user seed; run the necessary IPC no-replay/bounded-failure, Caps no-toggle
+and representative candidate/commit/data-preservation smoke under their own exact
+approval; review an Install action specification; obtain exact action-time approval;
+then invoke the fixed-root installer with that specification's digest. Broad learning,
+all-schema and performance qualification are deferred, and no 2x claim is implied.
+
+`New-LabActionSpec -Manifest ... -Context ... -Action Install -TargetUserSid ...
+-ComputerName ... -ExpiresUtc <UTC> -ReviewReference ... -SeedDescriptorSha256 ...`
+is pure plan generation.
+It does not run the adapter or provide consent. The resulting JSON binds the
+manifest digest, canonical operation-plan digest, controller/module byte hashes,
+fixed roots, target user SID, host, expiry (at most 24 hours when used), action and
+no-original/default/startup effects. The reviewer approves that exact file SHA256.
+`Manage-Lab.ps1 -Action Install -PackageDirectory ... -ActionSpecPath ...
+-ExpectedActionSpecSha256 ... -SeedDescriptorPath ...` verifies it again; changed code, data plan, target,
+action or expiry fails before native effects. The controller must already be
+explicitly elevated; it never triggers UAC or switches users itself. The digest
+check binds externally obtained approval; the JSON is not an authentication or
+consent mechanism and must never be autoissued and immediately executed by an agent.
 
 The native adapter source targets only the fixed Program Files Lab product root
 and fixed independent user-data root. It refuses replacement/upgrade, links,
@@ -87,20 +107,54 @@ Only exact manifest-owned files and values are removed; shared registry parents
 and both original and Lab learned user data are preserved. Directories are removed
 only when empty, with no recursive delete or reboot-delayed replacement/deletion.
 
-The active/default Lab profile guard is not implemented or VM-validated yet.
+The active/default Lab profile guard is not implemented yet.
 `ReviewedUninstallProfileGuardEnabled` therefore remains a second source-level
 false gate. Even enabling the general runtime adapter cannot perform uninstall.
 Unregistering an active/default TIP can cause Windows to select a fallback without
 an explicit SetDefault call; absence of such a call is not proof of no default
-impact. A future approved test must verify detection and require manual profile
-selection/default changes before removal, without automatically switching either
-input method. This is an explicit uninstaller completion blocker.
+impact. `ITfInputProcessorProfileMgr::GetActiveProfile` in the controller would
+observe only that calling thread and cannot prove that another application is not
+using Lab. A thread HKL language check also cannot identify one TSF service among
+several sharing the Chinese locale. Therefore the code refuses removal rather than
+pretending those queries prove safety. Manual prerequisites are that the user
+select another profile in relevant applications, ensure Lab is not the Windows
+default and stop only the Lab server. Those prerequisites alone are not machine
+verified by this controller. An exact future uninstall action remains blocked until
+adequate active/default evidence is implemented/reviewed; no automatic selection,
+default restore, old-server stop or old-profile removal is permitted. This is the
+specific remaining trial-uninstaller technical blocker, not a demand for exhaustive
+production qualification. Installation and manual trial activation have separate
+approval scopes and do not authorize uninstall or default changes.
 
-Before installation, the independent Lab user tree must already be seeded and
+This host has no `C:/Program Files/PowerShell/7/pwsh.exe`; its current PS7 tool
+interpreter is under the user's `.cache/codex-runtimes/` tree. That path is not a
+durable elevated uninstall controller. The trial therefore writes only its own
+display/location/identity metadata and ownership receipts, with no UninstallString.
+It does not install another PowerShell or port to Windows PowerShell 5.1. Installation
+may be invoked by the current exact reviewed tool action, but automatic uninstall
+is unavailable until a durable reviewed controller and safe active/default evidence
+are provided. Do not describe this trial as fully reversible or runtime-validated.
+
+Before installation, the independent candidate user tree must be staged and
 audited from the verified dated backup. A marker alone does not audit Lua, absolute
-YAML paths, hard links or synchronization targets. The data-seed audit contract and
-exact logical database equality are mandatory pre-activation evidence; missing
-evidence keeps the runtime gate closed. This installer never copies live userdb.
+YAML paths, hard links or synchronization targets. The candidate seed descriptor
+must bind its dated snapshot, fresh byte-copy inventory, exact unchanged nine-DB
+state, independent owner/sync identity, minimal installation.yaml relocations and
+explicitly selected Lua deltas. Necessary startup/writable-path closure review and
+representative data preservation smoke remain trial evidence. Full all-schema,
+long-learning and first-sync qualification are deferred. This installer never copies
+live userdb. Its exact reviewed Install operation explicitly includes importing the
+336-file descriptor inventory into a fresh independent user root. Source files and
+the completed destination are hash-verified, file writes use CreateNew byte copies,
+the owner marker is copied last, and each copied file is recorded in the install
+receipt before registration. Existing or partial user roots are preserved and block
+a fresh install. Failure leaves the independent seed/receipt for explicit recovery;
+uninstall never deletes learned user data. No import is authorized by merely
+generating an action specification.
+The user has explicitly accepted the October 20 dated dictionary/learning seed for
+this trial. It is not current live weights, and no fresh original-server stop or
+synchronization is required or authorized by that acceptance. Custom binary/runtime,
+AppData import and installation approvals remain separate.
 
 ## Partial failure and recovery
 
