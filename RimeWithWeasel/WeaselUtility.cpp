@@ -1,27 +1,18 @@
 #include "stdafx.h"
 #include <filesystem>
 #include <string>
-#include <fstream>
-#include <WeaselLabIdentity.h>
+#include <WeaselLabMarker.h>
 #include <stdexcept>
 #include <WeaselUtility.h>
 
 namespace {
 fs::path RequireLabRoot(const fs::path& root) {
-  const auto marker = root / L".weasel-lab-owner";
-  for (fs::path current = marker; !current.empty();) {
-    const DWORD attributes = GetFileAttributesW(current.c_str());
-    if (attributes != INVALID_FILE_ATTRIBUTES &&
-        (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
-      throw std::runtime_error("Weasel Lab data path cannot contain reparse points");
-    const auto parent = current.parent_path();
-    if (parent == current) break;
-    current = parent;
-  }
-  std::ifstream input(marker);
-  std::string owner;
-  if (!std::getline(input, owner) || owner != WEASEL_LAB_INSTALL_ID)
-    throw std::runtime_error("Weasel Lab data ownership marker missing or invalid");
+  const auto result = weasel_lab::ReadOwnedMarker(root);
+  if (!result.accepted())
+    throw std::runtime_error(
+        std::string("Weasel Lab ownership marker stage=") +
+        weasel_lab::MarkerStageName(result.stage) +
+        " error=" + std::to_string(result.error));
   return root;
 }
 }  // namespace

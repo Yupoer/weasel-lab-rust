@@ -1,32 +1,12 @@
 #pragma once
 #include <filesystem>
-#include <fstream>
 #include <string>
-#include <WeaselLabIdentity.h>
+#include <WeaselLabMarker.h>
 
 // A registry value is not authority to launch a script or visit old user data.
 // No creation, canonicalization through links, original-product fallback or IPC.
 inline bool IsOwnedLabDirectory(const std::filesystem::path& root) {
-  if (root.empty() || !root.is_absolute()) return false;
-  const auto drive = root.root_name().wstring();
-  if (drive.size() != 2 || drive[1] != L':') return false;
-  const auto normalized = root.lexically_normal();
-  for (auto current = normalized; !current.empty();) {
-    const auto attributes = GetFileAttributesW(current.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES ||
-        (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
-    const auto parent = current.parent_path();
-    if (parent == current) break;
-    current = parent;
-  }
-  const auto marker = normalized / L".weasel-lab-owner";
-  const auto attributes = GetFileAttributesW(marker.c_str());
-  if (attributes == INVALID_FILE_ATTRIBUTES ||
-      (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
-    return false;
-  std::ifstream input(marker);
-  std::string owner;
-  return std::getline(input, owner) && owner == WEASEL_LAB_INSTALL_ID;
+  return weasel_lab::ReadOwnedMarker(root).accepted();
 }
 
 inline bool IsOwnedLabInstallDirectory(const std::filesystem::path& root) {
