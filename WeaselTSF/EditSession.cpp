@@ -26,6 +26,8 @@ HRESULT WeaselTSF::_ApplyEditResponse(
                                 active ? &_cand->style() : nullptr);
 
   bool ok = response.Read(std::ref(parser));
+  if (!ok)
+    return E_FAIL;
 
   if (ok) {
     if (!commit.empty()) {
@@ -72,5 +74,5 @@ HRESULT WeaselTSF::_ApplyEditResponse(
     _UpdateUI(*context, _status);
   }
 
-  return TRUE;
+  return S_OK;
 }
