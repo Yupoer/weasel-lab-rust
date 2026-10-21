@@ -6,6 +6,7 @@
 #include <WeaselUtility.h>
 #include <OverlappedPipeConnection.h>
 #include <PipeThreadDrain.h>
+#include <ShutdownReply.h>
 #include <atomic>
 #include <list>
 #include <thread>
@@ -28,7 +29,7 @@ class PipeServer : public PipeChannel<DWORD, PipeMessage> {
  private:
   void Listen(ServerHandler const& handler);
   void ReapFinished();
-  static void Process(Connection& connection, HANDLE stop,
+  static bool Process(Connection& connection, HANDLE stop,
                        ServerHandler const& handler);
   struct Worker {
     std::thread thread;
@@ -39,6 +40,7 @@ class PipeServer : public PipeChannel<DWORD, PipeMessage> {
   std::thread listener_;
   // Only the listener mutates this list. Drain reads it after listener join.
   std::list<std::unique_ptr<Worker>> workers_;
+  std::function<void()> stopped_;
 };
 }  // namespace weasel
 
@@ -189,6 +191,9 @@ int ServerImpl::Run() {
                          PipeServer::Connection& connection) -> DWORD {
     std::lock_guard guard(g_api_mutex);
     if (channel->Stopping()) throw DWORD(ERROR_OPERATION_ABORTED);
+    if (msg.Msg < WEASEL_IPC_ECHO || msg.Msg >= WEASEL_IPC_LAST_COMMAND ||
+        (connection.HasRequestBody() != (msg.Msg == WEASEL_IPC_START_SESSION)))
+      throw DWORD(ERROR_INVALID_DATA);
     m_requestChannel = &connection;
     struct ResetChannel {
       PipeChannel<DWORD, PipeMessage>*& current;
@@ -196,19 +201,21 @@ int ServerImpl::Run() {
     } reset{m_requestChannel};
     return HandlePipeMessage(msg);
   };
+  CMessageLoop theLoop;
+  _Module.AddMessageLoop(&theLoop);
+  struct RemoveLoopOnExit {
+    ~RemoveLoopOnExit() { _Module.RemoveMessageLoop(); }
+  } remove_loop;
   channel->Start(listener, [this] { Stop(); });
   struct DrainOnExit {
     PipeServer& server;
     ~DrainOnExit() { server.Drain(); }
   } drain{*channel};
 
-  CMessageLoop theLoop;
-  _Module.AddMessageLoop(&theLoop);
   int nRet = theLoop.Run();
   // Keep the UI and handler alive while workers finish. Never hold the API
   // mutex here: an active handler may be waiting for synchronous UI messages.
   channel->Drain();
-  _Module.RemoveMessageLoop();
   return nRet;
 }
 
@@ -255,7 +262,8 @@ DWORD ServerImpl::OnKeyEvent(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnShutdownServer(WEASEL_IPC_COMMAND uMsg,
                                    DWORD wParam,
                                    DWORD lParam) {
-  Stop();
+  // The worker attempts reply + peer finish within one grace deadline before
+  // global stop. Do not cancel our own reply here; delivery may remain uncertain.
   return 0;
 }
 
@@ -449,11 +457,12 @@ void PipeServer::RequestStop() {
 
 void PipeServer::Start(ServerHandler handler, std::function<void()> stopped) {
   // This server instance has one run lifetime. Stop is deliberately sticky.
-  listener_ = std::thread([this, handler = std::move(handler), stopped = std::move(stopped)] {
+  stopped_ = std::move(stopped);
+  listener_ = std::thread([this, handler = std::move(handler)] {
     Listen(handler);
     // If resource exhaustion stops accepting, let the UI loop leave too.
     // This callback's owner remains alive until Drain joins the listener.
-    stopped();
+    stopped_();
   });
 }
 
@@ -498,7 +507,10 @@ void PipeServer::Listen(ServerHandler const& handler) {
       Worker* worker = workers_.back().get();
       try {
         worker->thread = std::thread([this, handler, connection, worker] {
-          Process(*connection, stop_, handler);
+          if (Process(*connection, stop_, handler)) {
+            RequestStop();
+            stopped_();
+          }
           worker->done.store(true, std::memory_order_release);
         });
       } catch (...) {
@@ -517,20 +529,29 @@ void PipeServer::Listen(ServerHandler const& handler) {
   }
 }
 
-void PipeServer::Process(Connection& connection, HANDLE stop,
+bool PipeServer::Process(Connection& connection, HANDLE stop,
                          ServerHandler const& handler) {
+  bool shutdown_requested = false;
   try {
     while (::WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) {
       const Res msg = connection.Receive();
-      if (::WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return;
+      if (::WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return false;
       const Msg response = handler(msg, connection);
+      shutdown_requested = msg.Msg == WEASEL_IPC_SHUTDOWN_SERVER;
       // Never replay after a handler may have applied a commit. Stop cancels
       // transport only; an in-flight Rime/Lua handler must return normally.
+      if (shutdown_requested) {
+        // A finite graceful-delivery window; an unresponsive peer cannot keep
+        // shutdown pending indefinitely. Timeout is not confirmed delivery.
+        SendShutdownReply(connection, response, 2000);
+        return true;
+      }
       connection.Respond(response);
     }
   } catch (...) {
     // Connection ownership survives until this worker releases its capture.
   }
+  return shutdown_requested;
 }
 
 // weasel::Server

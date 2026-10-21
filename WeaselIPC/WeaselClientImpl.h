@@ -1,6 +1,6 @@
 #pragma once
 #include <WeaselIPC.h>
-#include <PipeChannel.h>
+#include <BoundedPipeClient.h>
 
 namespace weasel {
 
@@ -43,7 +43,7 @@ class ClientImpl {
   std::wstring app_name;
   bool is_ime;
 
-  PipeChannel<PipeMessage> channel;
+  BoundedPipeClient<PipeMessage> channel;
 };
 
 }  // namespace weasel

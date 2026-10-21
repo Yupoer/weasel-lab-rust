@@ -53,6 +53,10 @@ void ClientImpl::Disconnect() {
 
 void ClientImpl::ShutdownServer() {
   _SendMessage(WEASEL_IPC_SHUTDOWN_SERVER, 0, 0);
+  // On success the peer sees close only after this client read the DWORD.
+  // On failure transport already disconnected; neither case sends EndSession.
+  session_id = 0;
+  channel.Disconnect();
 }
 
 bool ClientImpl::ProcessKeyEvent(KeyEvent const& keyEvent) {
@@ -61,7 +65,9 @@ bool ClientImpl::ProcessKeyEvent(KeyEvent const& keyEvent) {
 
   LRESULT ret =
       _SendMessage(WEASEL_IPC_PROCESS_KEY_EVENT, keyEvent, session_id);
-  return ret != 0;
+  // A lost reply may follow an applied key/commit. Never pass that same key
+  // to the application as fresh input or replay it against another session.
+  return ret != 0 || channel.Outcome() == PipeRequestOutcome::uncertain;
 }
 
 bool ClientImpl::CommitComposition() {
@@ -171,7 +177,7 @@ bool ClientImpl::Echo() {
     return false;
 
   UINT serverEcho = _SendMessage(WEASEL_IPC_ECHO, 0, session_id);
-  return (serverEcho == session_id);
+  return _Active() && (serverEcho == session_id);
 }
 
 bool ClientImpl::GetResponseData(ResponseHandler const& handler) {
@@ -195,8 +201,12 @@ LRESULT ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
                                  DWORD lParam) {
   try {
     PipeMessage req{Msg, wParam, lParam};
-    return channel.Transact(req);
+    const bool management = Msg == WEASEL_IPC_START_SESSION ||
+        Msg == WEASEL_IPC_START_MAINTENANCE || Msg == WEASEL_IPC_END_MAINTENANCE ||
+        Msg == WEASEL_IPC_SHUTDOWN_SERVER;
+    return channel.Transact(req, management);
   } catch (DWORD /* ex */) {
+    session_id = 0;
     return 0;
   }
 }
