@@ -232,7 +232,8 @@ void WeaselTSF::_Reconnect() {
   }
 }
 
-static unsigned int retry = 0;
+// TSF can have multiple apartment threads; retry accounting is never shared.
+static thread_local unsigned int retry = 0;
 
 bool WeaselTSF::_EnsureServerConnected() {
   if (!m_client.Echo()) {
