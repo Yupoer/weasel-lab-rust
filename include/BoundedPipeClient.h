@@ -100,7 +100,7 @@ class BoundedPipeClient : public PipeChannel<Msg, Res> {
   }
   template <typename Handler>
   bool HandleResponseData(const Handler& handler) {
-    return response_.Peek(handler);
+    return response_.Read(handler);
   }
  private:
   void Ensure(PipeDeadline<Api>& deadline) {
