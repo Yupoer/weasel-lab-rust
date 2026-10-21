@@ -1,3 +1,4 @@
+#requires -Version 7.5
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $script:InstallId='{8089EBCF-BBAD-4B83-B260-6230F9671D2C}'
@@ -267,7 +268,7 @@ function Invoke-LabPlan {
   Assert-LabNoReparse $ActionSpecPath
   $bytes=[IO.File]::ReadAllBytes($ActionSpecPath)
   if((Get-LabHash $bytes) -cne $ExpectedActionSpecSha256){throw 'Reviewed action specification bytes changed'}
-  $spec=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
+  $spec=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json -DateKind String
   $context=Get-LabNativeContext
   $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $code=@{}
@@ -616,7 +617,7 @@ function Invoke-LabPhase {
   if($ExpectedActionSpecSha256 -cnotmatch '^[0-9a-f]{64}$'){throw 'Exact externally approved phase specification SHA256 required'}
   Assert-LabNoReparse $ActionSpecPath;$bytes=[IO.File]::ReadAllBytes($ActionSpecPath)
   if((Get-LabHash $bytes) -cne $ExpectedActionSpecSha256){throw 'Reviewed phase specification bytes changed'}
-  $spec=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
+  $spec=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json -DateKind String
   Assert-LabNoReparse $SeedDescriptorPath;$seedBytes=[IO.File]::ReadAllBytes($SeedDescriptorPath)
   if((Get-LabHash $seedBytes) -cne $spec.seed_descriptor_sha256){throw 'Exact phase seed descriptor bytes changed'}
   $seed=[Text.Encoding]::UTF8.GetString($seedBytes)|ConvertFrom-Json;$context=Get-LabPhaseContext $Phase
