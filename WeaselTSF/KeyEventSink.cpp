@@ -4,11 +4,38 @@
 #include <KeyEvent.h>
 #include "CandidateList.h"
 
+#if !defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) || !WEASEL_LAB_CAPS_OS_PASSTHROUGH
 static weasel::KeyEvent prevKeyEvent;
 static BOOL prevfEaten = FALSE;
 static int keyCountToSimulate = 0;
+#endif
+
+#if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
+bool WeaselTSF::_ProcessLabCapsLock(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+  if (wParam != VK_CAPITAL)
+    return false;
+  // Test/Key callbacks may be duplicated or omitted by applications. Caps is
+  // an idempotent engine prechain cancellation, so duplicate delivery is safe.
+  // Never let a pending eaten-key flag or transport uncertainty swallow it.
+  _fTestKeyDownPending = _fTestKeyUpPending = FALSE;
+  weasel::KeyEvent ke;
+  GetKeyboardState(_lpbKeyState);
+  if (ConvertKeyEvent(static_cast<UINT>(wParam), lParam, _lpbKeyState, ke)) {
+    // Best effort only on the existing active session; do not cold-connect or
+    // launch a server for Caps. A failed request invalidates that session, so
+    // a following Shift release cannot reuse a stale pending modifier tap.
+    m_client.ProcessControlKeyEvent(ke);
+  }
+  *pfEaten = FALSE;
+  return true;
+}
+#endif
 
 void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+#if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
+  if (_ProcessLabCapsLock(wParam, lParam, pfEaten))
+    return;
+#endif
   // when _IsKeyboardDisabled don't eat the key,
   // when keyboard closable and keyboard closed, don't eat the key
   if ((_isToOpenClose && !_IsKeyboardOpen()) || _IsKeyboardDisabled()) {
@@ -34,6 +61,9 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
       else if (ke.keycode == ibus::Down)
         ke.keycode = ibus::Up;
     }
+#if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
+    *pfEaten = (BOOL)m_client.ProcessKeyEvent(ke);
+#else
     if (!keyCountToSimulate)
       *pfEaten = (BOOL)m_client.ProcessKeyEvent(ke);
 
@@ -59,6 +89,7 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
 
     prevfEaten = *pfEaten;
     prevKeyEvent = ke;
+#endif
   }
 }
 
@@ -87,6 +118,11 @@ STDAPI WeaselTSF::OnTestKeyDown(ITfContext* pContext,
                                 WPARAM wParam,
                                 LPARAM lParam,
                                 BOOL* pfEaten) {
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::InputBudgetMs);
+#if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
+  if (_ProcessLabCapsLock(wParam, lParam, pfEaten))
+    return S_OK;
+#endif
   _fTestKeyUpPending = FALSE;
   if (_fTestKeyDownPending) {
     *pfEaten = TRUE;
@@ -103,6 +139,11 @@ STDAPI WeaselTSF::OnKeyDown(ITfContext* pContext,
                             WPARAM wParam,
                             LPARAM lParam,
                             BOOL* pfEaten) {
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::InputBudgetMs);
+#if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
+  if (_ProcessLabCapsLock(wParam, lParam, pfEaten))
+    return S_OK;
+#endif
   _fTestKeyUpPending = FALSE;
   if (_fTestKeyDownPending) {
     _fTestKeyDownPending = FALSE;
@@ -118,6 +159,11 @@ STDAPI WeaselTSF::OnTestKeyUp(ITfContext* pContext,
                               WPARAM wParam,
                               LPARAM lParam,
                               BOOL* pfEaten) {
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::InputBudgetMs);
+#if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
+  if (_ProcessLabCapsLock(wParam, lParam, pfEaten))
+    return S_OK;
+#endif
   _fTestKeyDownPending = FALSE;
   if (_fTestKeyUpPending) {
     *pfEaten = TRUE;
@@ -134,6 +180,11 @@ STDAPI WeaselTSF::OnKeyUp(ITfContext* pContext,
                           WPARAM wParam,
                           LPARAM lParam,
                           BOOL* pfEaten) {
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::InputBudgetMs);
+#if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
+  if (_ProcessLabCapsLock(wParam, lParam, pfEaten))
+    return S_OK;
+#endif
   _fTestKeyDownPending = FALSE;
   if (_fTestKeyUpPending) {
     _fTestKeyUpPending = FALSE;

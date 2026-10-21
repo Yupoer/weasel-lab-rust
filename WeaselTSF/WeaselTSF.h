@@ -3,6 +3,7 @@
 #include "Globals.h"
 #include <WeaselIPC.h>
 #include <WeaselIPCData.h>
+#include <WeaselPendingEdit.h>
 
 class CCandidateList;
 class CLangBarItemButton;
@@ -86,6 +87,20 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   /* ITfEditSession */
   STDMETHODIMP DoEditSession(TfEditCookie ec);
+  HRESULT _ApplyEditResponse(TfEditCookie ec, com_ptr<ITfContext> pContext,
+                            weasel::Client::ResponseData response,
+                            unsigned long long generation);
+  void _InvalidatePendingEditSessions();
+  unsigned long long _EditSessionGeneration() const { return _editSessionGeneration; }
+  bool _IsEditSessionValid(unsigned long long generation) const {
+    return _pThreadMgr && generation == _editSessionGeneration;
+  }
+  com_ptr<ITfComposition> _GetComposition(com_ptr<ITfContext> context) const;
+  bool _IsActiveCompositionContext(com_ptr<ITfContext> context) const;
+  bool _IsCurrentComposition(com_ptr<ITfContext> context,
+                             com_ptr<ITfComposition> expected) const;
+  HRESULT _CompleteComposition(TfEditCookie ec, com_ptr<ITfContext> context,
+                               com_ptr<ITfComposition> expected);
 
   /* ITfActiveLanguageProfileNotifySink */
   STDMETHODIMP OnActivated(REFCLSID clsid,
@@ -110,17 +125,21 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   HRESULT _SetCompartmentDWORD(const DWORD& value, const GUID guid);
 
   /* Composition */
-  void _StartComposition(com_ptr<ITfContext> pContext,
-                         BOOL fCUASWorkaroundEnabled);
-  void _EndComposition(com_ptr<ITfContext> pContext, BOOL clear);
-  BOOL _ShowInlinePreedit(com_ptr<ITfContext> pContext,
-                          const std::shared_ptr<weasel::Context> context);
+  HRESULT _StartComposition(com_ptr<ITfContext> pContext,
+                         BOOL fCUASWorkaroundEnabled,
+                         const TfEditCookie* grantedCookie = nullptr);
+  HRESULT _EndComposition(com_ptr<ITfContext> pContext, BOOL clear,
+                       const TfEditCookie* grantedCookie = nullptr);
+  HRESULT _ShowInlinePreedit(com_ptr<ITfContext> pContext,
+                          const std::shared_ptr<weasel::Context> context,
+                          const TfEditCookie* grantedCookie = nullptr);
   void _UpdateComposition(com_ptr<ITfContext> pContext);
   BOOL _IsComposing();
-  void _SetComposition(com_ptr<ITfComposition> pComposition);
+  void _SetComposition(com_ptr<ITfComposition> pComposition,
+                        com_ptr<ITfContext> context);
   void _SetCompositionPosition(const RECT& rc);
   BOOL _UpdateCompositionWindow(com_ptr<ITfContext> pContext);
-  void _FinalizeComposition();
+  void _FinalizeComposition(com_ptr<ITfComposition> expected);
   void _AbortComposition(bool clear = true);
 
   /* Language bar */
@@ -170,6 +189,9 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   BOOL _InitKeyEventSink();
   void _UninitKeyEventSink();
   void _ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+#if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
+  bool _ProcessLabCapsLock(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+#endif
 
   BOOL _InitPreservedKey();
   void _UninitPreservedKey();
@@ -180,7 +202,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   void _ShowLanguageBar(BOOL show);
   void _EnableLanguageBar(BOOL enable);
 
-  BOOL _InsertText(com_ptr<ITfContext> pContext, const std::wstring& ext);
+  HRESULT _InsertText(com_ptr<ITfContext> pContext, const std::wstring& ext,
+                   const TfEditCookie* grantedCookie = nullptr);
 
   void _DeleteCandidateList();
 
@@ -205,12 +228,16 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   BOOL _fTestKeyDownPending, _fTestKeyUpPending;
 
   com_ptr<ITfContext> _pEditSessionContext;
+  unsigned long long _editSessionGeneration = 0;
   std::wstring _editSessionText;
 
   com_ptr<CCompartmentEventSink> _pKeyboardCompartmentSink;
   com_ptr<CCompartmentEventSink> _pConvertionCompartmentSink;
 
   com_ptr<ITfComposition> _pComposition;
+  com_ptr<ITfComposition> _endingComposition;
+  weasel::ContextCompositionBindings<com_ptr<IUnknown>, com_ptr<ITfContext>,
+                                      com_ptr<ITfComposition>> _compositionBindings;
 
   com_ptr<CLangBarItemButton> _pLangBarButton;
 
