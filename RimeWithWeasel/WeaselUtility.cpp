@@ -9,10 +9,7 @@ namespace {
 fs::path RequireLabRoot(const fs::path& root) {
   const auto result = weasel_lab::ReadOwnedMarker(root);
   if (!result.accepted())
-    throw std::runtime_error(
-        std::string("Weasel Lab ownership marker stage=") +
-        weasel_lab::MarkerStageName(result.stage) +
-        " error=" + std::to_string(result.error));
+    throw weasel_lab::MarkerError(result);
   return root;
 }
 }  // namespace
