@@ -32,11 +32,14 @@ isolated, inactive Lab files and learning data is preferable to unsafe cleanup.
    remove the whole Chinese language or an original keyboard. Windows labels can
    vary; an ambiguous/missing Remove action is a reason to stop, not to edit other
    input methods or broad registry trees.
-3. Sign out and sign back in after the explicit Lab keyboard removal, without
+3. Only when the user explicitly chooses this later removal action, sign out and
+   sign back in after the explicit Lab keyboard removal, without
    selecting or launching Lab again. This is a user action, not an automatic
    restart/sign-out command. Record which Windows account/session was used and
    that removal preceded the new session. The Lab installer creates no login
-   startup entry and does not set a default. Other users who selected Lab must do
+   startup entry and does not set a default. Sign-out ends the user's applications
+   and original server session too; installation approval never authorizes this
+   action, and no tool automates it. Other users who selected Lab must do
    the equivalent removal/sign-out first; do not inspect or change their profiles
    without authorization.
 
@@ -75,7 +78,14 @@ and arrange a separately reviewed host inspection; do not weaken the check.
 
 ## Exact Lab identity and allowed cleanup effects
 
-- Install root: `C:\Program Files\WeaselLab\weasel-lab-0.17.4-lab1`.
+- x64/backend install root: `C:\Program Files\WeaselLab\weasel-lab-0.17.4-lab1`.
+- x86 install root: `C:\Program Files (x86)\WeaselLab\weasel-lab-0.17.4-lab1`.
+  The 109-file logical manifest maps `x86/*` and `WeaselLabSetup.exe` to this root;
+  all other paths map to the x64/backend root. Receipt and every owned file must
+  be verified with the same two-root context using `Get-LabOwnedReceipt -Context`.
+  Module-absence and cleanup evidence must cover both roots. Do not use the old
+  single-root uninstall plan against a v2 installation; the automatic gate stays
+  closed. Never recursively delete either family/Program Files parent.
 - Preserved user root: `C:\Users\alex.shen\AppData\Roaming\Rime-WeaselLab`.
 - Installation identity: `{8089EBCF-BBAD-4B83-B260-6230F9671D2C}`.
 - CLSID: `{7EC5F598-3354-4E6E-8FB5-2981D6B1EA65}`.

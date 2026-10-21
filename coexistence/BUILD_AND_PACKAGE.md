@@ -163,6 +163,67 @@ this trial. It is not current live weights, and no fresh original-server stop or
 synchronization is required or authorized by that acceptance. Custom binary/runtime,
 AppData import and installation approvals remain separate.
 
+## Three-phase current-account trial installation (v2)
+
+This is a concrete candidate plan, not installation approval. Classic machine TSF
+registration needs an explicitly approved administrator phase. Only alex is enabled;
+this is not represented as a proven HKCU-only installation. The two fresh roots are
+`C:\Program Files\WeaselLab\weasel-lab-0.17.4-lab1` and
+`C:\Program Files (x86)\WeaselLab\weasel-lab-0.17.4-lab1`.
+The x86 DLL/IMM files and x86 Setup executable map to the second root; other files
+map to the first. Both private frontend registry views point to the owned x64
+backend in the first root. The logical package remains 109 hash-pinned files.
+
+1. **Seed**, alex's ordinary token only: verify the exact 336-file dated descriptor,
+   create fresh `C:\Users\alex.shen\AppData\Roaming\Rime-WeaselLab`, copy with
+   CreateNew and hash verification, owner marker last, journal every copied file.
+2. **Machine**, an actual elevated administrator token, possibly another SID:
+   create the two fresh version roots; create a missing `WeaselLab` family parent
+   only when absent. Existing parents are read-only checked and unsafe permissions
+   cause refusal, never a parent/global ACL rewrite. New roots/files have protected
+   administrator ownership: SYSTEM/Administrators full control, Authenticated Users,
+   ALL APPLICATION PACKAGES and ALL RESTRICTED APPLICATION PACKAGES read/execute.
+   Copy the 109 pinned files and register only private Lab COM/TIP/category identities
+   using System32/SysWOW64 regsvr32. Registration creates five disabled LANGID
+   profiles (0804,0404,0c04,1404,1004) and 16 categories per architecture. Registration
+   makes the TIP globally discoverable with default-enabled FALSE; only the separate
+   alex phase enables 0404. This is not private machine registration for one user.
+   No administrator
+   AppData is resolved/copied and no profile is enabled for the administrator.
+3. **Enable**, alex's ordinary token only: require complete matching Seed and
+   protected Machine receipts, both root/file ownership policies, all installed
+   hashes and exact HKLM COM/frontend paths; reject HKCU private COM shadows.
+   Enable only Lab 0404 using System32 input.dll InstallLayoutOrTip flags 0.
+
+`Manage-Lab.ps1 -Action PlanInstall -Phase Seed|Machine|Enable -PackageDirectory
+<sealed-v2> -SeedDescriptorPath <pinned-descriptor>` produces a read-only plan.
+Each actual `-Action Install` additionally requires its own `-ActionSpecPath` and
+`-ExpectedActionSpecSha256`, separately approved at action time. `New-LabPhaseSpec`
+binds phase, common transaction, alex SID, ALEX-SHEN, fixed roots, payload/module/
+controller/seed hashes, canonical operation plan, role and UTC expiry (at most 24h).
+Machine binds the exact Seed spec SHA; Enable binds both predecessor spec SHAs.
+A digest or expiry alone is not human consent. No automatic UAC relaunch exists.
+The previous combined Install entry is disabled; there is no upgrade/overwrite.
+
+Machine persists an administratively protected receipt, exact actor and target SID,
+spec digests and every completed operation. A pending journal/partial transaction
+blocks Enable and requires explicit recovery. User receipts cannot supply arbitrary
+machine commands or select different roots. No phase starts/selects Lab, creates a
+startup/service entry, changes default, syncs or writes back to original data.
+Later manual Lab selection can load the custom TSF DLL and start its independent
+server; that runtime/manual-trial scope remains a separate necessary approval.
+
+After any future approved Enable, root will perform a read-only comparison with
+`evidence/USER-INPUT-PROFILE-BASELINE-20261021.json`: non-Lab old Weasel 0404 and
+English 0409 entries and the null default override must remain unchanged. Flags 0
+states intent; it does not replace host verification. If comparison differs, stop
+and report; do not automatically restore/change a default or other input method.
+
+The current automatic uninstaller remains closed, without an ephemeral cached
+PowerShell UninstallString. See MANUAL_REMOVAL.md for a separately approved manual
+route covering both roots and preserving all Lab learning. UI coexistence and
+removal are not yet verified on this host; no production-readiness/2x claim is made.
+
 ## Partial failure and recovery
 
 The first freshly created Lab directory immediately receives an ownership receipt
