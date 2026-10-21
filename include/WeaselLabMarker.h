@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <cstring>
 #include <filesystem>
+#include <exception>
 #include <new>
 #include <WeaselLabIdentity.h>
 
@@ -16,6 +17,17 @@ struct MarkerResult {
   MarkerStage stage;
   DWORD error;
   bool accepted() const noexcept { return stage == MarkerStage::Accepted; }
+};
+
+class MarkerError : public std::exception {
+ public:
+  explicit MarkerError(MarkerResult result) noexcept : result_(result) {}
+  const char* what() const noexcept override {
+    return "Weasel Lab ownership marker rejected";
+  }
+  const MarkerResult& result() const noexcept { return result_; }
+ private:
+  MarkerResult result_;
 };
 
 inline const char* MarkerStageName(MarkerStage stage) noexcept {

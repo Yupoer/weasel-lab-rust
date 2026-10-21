@@ -14,14 +14,62 @@
 #include <ShellScalingApi.h>
 #include <WinUser.h>
 #include <memory>
+#include <WeaselLabMarker.h>
 #include <atlstr.h>
 #pragma comment(lib, "Shcore.lib")
 CAppModule _Module;
 
-int WINAPI _tWinMain(HINSTANCE hInstance,
+namespace {
+struct StartupCleanup {
+  bool com_initialized = false;
+  bool module_initialized = false;
+  ~StartupCleanup() noexcept {
+    if (module_initialized) _Module.Term();
+    if (com_initialized) ::CoUninitialize();
+  }
+};
+
+void ReportLabStartupFailure(const weasel_lab::MarkerResult* marker) noexcept {
+  // Only our fixed path/marker diagnostics may reach the log. Never log an
+  // arbitrary exception message that could contain dictionary/input content.
+  OutputDebugStringA("Weasel Lab startup failed.\r\n");
+  try {
+    const std::string detail = marker
+        ? std::string("ownership marker stage=") +
+              weasel_lab::MarkerStageName(marker->stage) +
+              " error=" + std::to_string(marker->error)
+        : "unhandled C++ startup exception";
+    const std::string line = "Weasel Lab startup failed: " + detail + "\r\n";
+    OutputDebugStringA(line.c_str());
+    const auto path = WeaselLogPath() / L"startup-error.log";
+    const HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                                   FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL |
+                                       FILE_FLAG_OPEN_REPARSE_POINT,
+                                   nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(file) == FILE_TYPE_DISK &&
+        GetFileInformationByHandle(file, &info) &&
+        !(info.dwFileAttributes &
+          (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+      DWORD written = 0;
+      WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written,
+                nullptr);
+    }
+    CloseHandle(file);
+  } catch (...) {
+    // OutputDebugString above still identifies a failed startup if logging is
+    // unavailable. No alternate data root, repair, restart or policy change.
+  }
+}
+}  // namespace
+
+static int RunServer(HINSTANCE hInstance,
                      HINSTANCE /*hPrevInstance*/,
                      LPTSTR lpstrCmdLine,
                      int nCmdShow) {
+  StartupCleanup cleanup;
   LANGID langId = get_language_id();
   SetThreadUILanguage(langId);
   SetThreadLocale(langId);
@@ -46,6 +94,7 @@ int WINAPI _tWinMain(HINSTANCE hInstance,
   }
 
   HRESULT hRes = ::CoInitialize(NULL);
+  cleanup.com_initialized = SUCCEEDED(hRes);
   // If you are running on NT 4.0 or higher you can use the following call
   // instead to make the EXE free threaded. This means that calls come in on a
   // random RPC thread.
@@ -60,6 +109,7 @@ int WINAPI _tWinMain(HINSTANCE hInstance,
       ICC_BAR_CLASSES);  // add flags to support other controls
 
   hRes = _Module.Init(NULL, hInstance);
+  cleanup.module_initialized = SUCCEEDED(hRes);
   ATLASSERT(SUCCEEDED(hRes));
 
   if (!wcscmp(L"/userdir", lpstrCmdLine)) {
@@ -118,13 +168,27 @@ int WINAPI _tWinMain(HINSTANCE hInstance,
     WeaselServerApp app;
     RegisterApplicationRestart(NULL, 0);
     nRet = app.Run();
+  } catch (const weasel_lab::MarkerError& error) {
+    ReportLabStartupFailure(&error.result());
+    nRet = -1;
   } catch (...) {
-    // bad luck...
+    ReportLabStartupFailure(nullptr);
     nRet = -1;
   }
 
-  _Module.Term();
-  ::CoUninitialize();
-
   return nRet;
+}
+
+int WINAPI _tWinMain(HINSTANCE hInstance, HINSTANCE previous,
+                    LPTSTR command_line, int show) {
+  // Path ownership validation and all command-line branches are inside this
+  // boundary; a rejected Lab path must fail closed without calling terminate.
+  try {
+    return RunServer(hInstance, previous, command_line, show);
+  } catch (const weasel_lab::MarkerError& error) {
+    ReportLabStartupFailure(&error.result());
+  } catch (...) {
+    ReportLabStartupFailure(nullptr);
+  }
+  return -1;
 }
