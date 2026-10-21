@@ -1,6 +1,7 @@
 // Synthetic API adapter: no real pipe, event or thread is created by these cases.
 #include <BoundedPipeClient.h>
 #include <ShutdownReply.h>
+#include <SessionPipeRequest.h>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -20,6 +21,7 @@ struct State {
   std::deque<Read> reads;
   std::vector<DWORD> capacities;
   std::vector<std::string> order;
+  std::vector<Header> requests;
 } s;
 struct Api {
   static ULONGLONG Now() { return s.now; }
@@ -41,8 +43,11 @@ struct Api {
     Check((wait != FALSE) == (s.wake != WAIT_OBJECT_0 + 1), "wrong completion wait mode");
     s.order.push_back("complete"); *bytes = 4; return TRUE;
   }
-  static BOOL Write(HANDLE, const void*, DWORD size, DWORD* bytes, OVERLAPPED*) {
+  static BOOL Write(HANDLE, const void* data, DWORD size, DWORD* bytes, OVERLAPPED*) {
     ++s.writes; s.now += s.write_elapsed; s.error = s.write_error;
+    if (size >= sizeof(Header)) {
+      Header header{}; std::memcpy(&header, data, sizeof(header)); s.requests.push_back(header);
+    }
     *bytes = s.write_bytes == MAXDWORD ? size : s.write_bytes;
     return s.write_error ? FALSE : TRUE;
   }
@@ -181,6 +186,26 @@ void ShutdownBlockedWriteDeadline() {
   Check(s.now == 100 && !connection.receipt_called && s.cancels == 1 && s.completes == 1,
         "shutdown blocked write escaped shared deadline/drain");
 }
+void LostCancelReplyRoutesShiftUpToNewSession() {
+  Reset(); Client client(L"unused", {100, 100, 100}); UINT session = 11;
+  Header cancel{2, 0, session}; // synthetic idempotent prechain cancel
+  Check(weasel::TrySessionPipeRequest(client, session, cancel) == 0 && session == 0 && !client.Connected(),
+        "lost cancel reply retained old routable session");
+  Header create{4, 0, 0};
+  Check(weasel::TrySessionPipeRequest(client, session, create, true) == 0 && !session && s.writes == 1,
+        "cooldown submitted create or retained session");
+  s.now += 2000;
+  client << L"action=session\nsession.client_app=fixture.exe\nsession.client_type=tsf\n.\n";
+  DWORD new_id = 22; std::vector<char> reply(sizeof(new_id)); std::memcpy(reply.data(), &new_id, sizeof(new_id));
+  s.reads.push_back({ERROR_SUCCESS, sizeof(new_id), reply});
+  session = weasel::TrySessionPipeRequest(client, session, create, true);
+  Check(session == new_id, "fresh session acknowledgement lost");
+  Header shift_up{3, 0, session}; HeaderRead();
+  weasel::TrySessionPipeRequest(client, session, shift_up);
+  Check(s.requests.size() == 3 && s.requests[0].lparam == 11 && s.requests[1].lparam == 0 &&
+        s.requests[2].lparam == 22 && s.requests[2].command == 3,
+        "following key routed to old session or cancel replayed");
+}
 }  // namespace
 int main() {
   try {
@@ -189,7 +214,8 @@ int main() {
     CumulativeBudget(); WriterOverflowNotSent(); NewRequestAfterFailureIsExplicit(); ShutdownReplyOrdering();
     ShutdownBlockedWriteDeadline();
     PendingResponseCompletes(); WaitFailureDrains();
-    std::cout << "PASS: 19 new recovery/deadline/frame policy cases; synthetic API only\n"; return 0;
+    LostCancelReplyRoutesShiftUpToNewSession();
+    std::cout << "PASS: 20 new recovery/deadline/frame policy cases; synthetic API only\n"; return 0;
   } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; }
     catch (DWORD error) { std::cerr << "FAIL: unexpected error " << error << '\n'; }
   return 1;
