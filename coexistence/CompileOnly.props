@@ -5,6 +5,7 @@
   <ItemDefinitionGroup>
     <ClCompile>
       <PreprocessorDefinitions Condition="'$(LabCapsOsPassThrough)'=='true'">WEASEL_LAB_CAPS_OS_PASSTHROUGH=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(LabValidatedInstaller)'=='true'">WEASEL_LAB_VALIDATED_INSTALLER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <AdditionalOptions>%(AdditionalOptions) /Z7 /Y-</AdditionalOptions>
     </ClCompile>

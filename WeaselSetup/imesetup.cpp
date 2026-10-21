@@ -26,18 +26,31 @@ typedef HRESULT(WINAPI* PTF_INSTALLLAYOUTORTIP)(LPCWSTR psz, DWORD dwFlags);
   L"SOFTWARE\\Microsoft\\Windows\\Windows Error " \
   L"Reporting\\LocalDumps\\WeaselLabServer.exe"
 
+// A loaded module cannot be overwritten or deleted, but it can be renamed.
+// Move it to a unique name and delete that name at reboot, so a pending
+// delete never targets a freshly installed module (upstream #1520).
+static BOOL retire_file(const std::wstring& file) {
+  const std::wstring retired =
+      file + L"." + std::to_wstring(GetTickCount64()) + L".old";
+  if (!MoveFileExW(file.c_str(), retired.c_str(), 0)) return FALSE;
+  MoveFileExW(retired.c_str(), NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+  return TRUE;
+}
+
 BOOL copy_file(const std::wstring& src, const std::wstring& dest) {
-  // Unique Lab module names; do not overwrite or schedule replacements at reboot.
+  // Unique Lab module names only.
   const auto name = fs::path(dest).filename().wstring();
   if (name.rfind(L"weasellab", 0) != 0) return FALSE;
+  if (CopyFileW(src.c_str(), dest.c_str(), TRUE)) return TRUE;
+  if (GetLastError() != ERROR_FILE_EXISTS || !retire_file(dest)) return FALSE;
   return CopyFileW(src.c_str(), dest.c_str(), TRUE);
 }
 
 BOOL delete_file(const std::wstring& file) {
   const auto name = fs::path(file).filename().wstring();
   if (name.rfind(L"weasellab", 0) != 0) return FALSE;
-  // A loaded module is left in place for an explicit later cleanup; no reboot mutation.
-  return DeleteFileW(file.c_str());
+  if (DeleteFileW(file.c_str())) return TRUE;
+  return GetLastError() != ERROR_FILE_NOT_FOUND && retire_file(file);
 }
 typedef BOOL(WINAPI* PISWOW64P2)(HANDLE, USHORT*, USHORT*);
 BOOL is_arm64_machine() {

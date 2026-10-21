@@ -1,3 +1,75 @@
+# 小狼毫 Lab（Weasel Lab）
+
+基於小狼毫 0.17.4 / librime 1.17.0 的自用分支（分支 `local/lab-integrated`），可與原版小狼毫並存。
+**私人 repo，內含個人環境路徑，請勿公開。**
+
+## 與原版的差異
+
+- 洋蔥注音 mixin 方案（需另行放入使用者資料夾，見下方）。
+- Caps Lock 不切換中英文：按下一律回到中文模式，Windows 大寫燈照常切換；大寫燈亮時 Enter、Backspace 仍正常。
+- Shift 單擊切換中英文（`Shift_L/Shift_R: commit_text`，設在 `default.custom.yaml`）。
+- 修正 IPC 首次建立 session 失敗、導致只能輸出英文的問題（overlapped `ERROR_MORE_DATA` 位元數）。
+- 獨立身分：`WeaselLab*.exe`、`weasellab*.dll`、獨立 CLSID／Profile、registry `Software\WeaselLab`、named pipe `WeaselLabNamedPipe`、資料夾 `%APPDATA%\Rime-WeaselLab`。
+- 啟動時檢查擁有者標記檔 `.weasel-lab-owner`，不符則拒絕啟動。
+
+## 目錄固定位置
+
+| 用途 | 路徑 |
+|---|---|
+| 程式 | `C:\Program Files\WeaselLab\weasel-lab-0.17.4-lab1`（x86 DLL 在 `C:\Program Files (x86)\WeaselLab\...`） |
+| 共用資料 | 程式目錄下的 `data`，內含 `.weasel-lab-owner` |
+| 使用者資料 | `%APPDATA%\Rime-WeaselLab`，內含 `.weasel-lab-owner` |
+| 日誌 | `%LOCALAPPDATA%\WeaselLab\logs` |
+
+`.weasel-lab-owner` 的內容為 38 個位元組：`{8089EBCF-BBAD-4B83-B260-6230F9671D2C}`（無換行）。
+
+## 建置
+
+需求：Visual Studio 2022 Build Tools（v143、ATL、Windows SDK 10.0.26100）、Boost 1.89、
+`rime.dll`（librime 1.17.0 加 Caps 補丁，見 [librime-caps](#librime-caps) 一節）、WinSparkle。
+
+```powershell
+# 範例：x64 後端與 Deployer
+MSBuild WeaselServer\WeaselServer.vcxproj /p:Configuration=Release /p:Platform=x64 `
+  /p:PlatformToolset=v143 /p:LabCapsOsPassThrough=true `
+  "/p:ForceImportBeforeCppTargets=$PWD\coexistence\CompileOnly.props" ...
+```
+
+完整參數見 `coexistence\Build-Frontend.ps1`（`-Platform x64|Win32 -Stage Build -CapsOsPassThrough`）。
+安裝工具需要 `/p:LabValidatedInstaller=true`（`WeaselSetup`）。
+
+### librime-caps
+
+`rime.dll` 來自 librime 1.17.0，加上三個 commit（分支 `local/capslock-behavior`）：
+`9c924a4`、`78ba278`、`7089261`（可選的 Caps Lock 作業系統穿透政策）。該 repo 不在此處。
+
+## 安裝（手動，每台電腦）
+
+> 尚未提供一鍵安裝檔。`installer\` 內的 NSIS 腳本與 `Build-LabRelease.ps1` **尚未實測**，請當作草稿。
+
+1. 以系統管理員身分把建置出的檔案放到 `C:\Program Files\WeaselLab\weasel-lab-0.17.4-lab1`：
+   `WeaselLabServer.exe`、`WeaselLabDeployer.exe`、`WeaselLabSetup.exe`、`rime.dll`、`WinSparkle.dll`、
+   `start_service.bat`、`x64\weasellabx64.dll`、`data\`（共用資料與標記檔）。
+   x86 的 `weasellab.dll` 放到 `C:\Program Files (x86)\WeaselLab\weasel-lab-0.17.4-lab1\x86`。
+2. 建立 `%APPDATA%\Rime-WeaselLab`，放入方案、字典、`lua`、`*.custom.yaml` 與 `.weasel-lab-owner`。
+   **必須在一般的桌面程式（如 PowerShell／檔案總管）中建立。** 從 MSIX 套件程式（如 Codex、Microsoft Store 版 Python）建立的資料夾會被重導向到套件目錄，後端看不到，錯誤為 `ownership marker stage=ancestor-attributes error=2`。
+3. 以系統管理員執行 `WeaselLabSetup.exe /t` 註冊輸入法。
+4. 以一般使用者執行 `WeaselLabDeployer.exe /deploy`，完成後執行 `WeaselLabServer.exe`。
+   PowerShell 5.1 的 `Start-Process` 會吃掉這些程式的參數，請用 `cmd /c` 或 `Invoke-CimMethod Win32_Process -MethodName Create`。
+5. 在 Windows 設定的語言與輸入法中選擇「小狼毫 Lab」。
+
+學習記錄（`*.userdb`）是個人資料，不在 repo 中；要帶到新電腦請用小狼毫的「用戶資料同步」。
+
+## 移除
+
+```powershell
+WeaselLabServer.exe /q
+WeaselLabSetup.exe /u        # 系統管理員
+```
+
+再刪除程式目錄。使用者資料夾保留，除非確定不再需要。
+
+---
 ﻿【小狼毫】輸入法
 ================
 
