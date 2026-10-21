@@ -296,10 +296,11 @@ void UnclaimedReplySurvivesControlFailureAndDisconnect() {
 void ParserMutationCannotAlterOwnedPacket() {
   Reset(); Client client(L"unused"); auto request = Request();
   QueueBody(L"action=commit\ncommit=fixture-A\n.\n"); client.Transact(request);
-  std::function<bool(LPWSTR, UINT)> mutator = [](LPWSTR body, UINT) { body[0] = L'X'; return true; };
-  Check(client.HandleResponseData(mutator), "legacy peek failed");
   auto owned = client.TakeResponseData();
-  Check(owned.Read([](LPWSTR body, DWORD) { return body[0] == L'a'; }), "parser mutation escaped private copy");
+  QueueBody(L"action=commit\ncommit=fixture-B\n.\n"); client.Transact(request);
+  std::function<bool(LPWSTR, UINT)> mutator = [](LPWSTR body, UINT) { body[0] = L'X'; return true; };
+  Check(client.HandleResponseData(mutator), "legacy consume failed");
+  Check(owned.Read([](LPWSTR body, DWORD) { return body[0] == L'a'; }), "parser mutation escaped owned packet");
 }
 void InvalidOwnedPacketRejected() {
   Error(ERROR_INVALID_DATA, [] { weasel::PipeResponseData invalid("x", 1); });
@@ -311,6 +312,26 @@ void DeadlineDuringSetupIsNotSubmitted() {
   Error(ERROR_TIMEOUT, [&] { client.Transact(request); });
   Check(!s.writes && client.Outcome() == weasel::PipeRequestOutcome::not_sent,
         "expired event setup falsely classified/submitted a mutation");
+}
+void LegacyConsumeThenFailureCannotRecommit() {
+  Reset(); Client client(L"unused", {100, 100, 100}); auto request = Request();
+  QueueBody(L"action=commit\ncommit=fixture-A\n.\n"); client.Transact(request);
+  int commits = 0;
+  std::function<bool(LPWSTR, UINT)> handler = [&](LPWSTR body, UINT) {
+    Check(std::wstring(body).find(L"fixture-A") != std::wstring::npos, "wrong legacy commit");
+    ++commits; return true;
+  };
+  Check(client.HandleResponseData(handler), "first legacy commit missing");
+  Error(ERROR_TIMEOUT, [&] { client.Transact(request); });
+  Check(!client.HandleResponseData(handler) && commits == 1,
+        "failed following key replayed previously consumed commit");
+}
+void RepeatedLegacyGetConsumesOnce() {
+  Reset(); Client client(L"unused"); auto request = Request();
+  QueueBody(L"action=commit\ncommit=fixture-A\n.\n"); client.Transact(request); int calls = 0;
+  std::function<bool(LPWSTR, UINT)> handler = [&](LPWSTR, UINT) { ++calls; return true; };
+  Check(client.HandleResponseData(handler) && !client.HandleResponseData(handler) && calls == 1 &&
+        client.TakeResponseData().Empty(), "legacy Get left an already consumed packet replayable");
 }
 }  // namespace
 int main() {
@@ -327,7 +348,8 @@ int main() {
     OwnedCommitSurvivesControlFaultRecoveryAndFollowingKey();
     UnclaimedReplySurvivesControlFailureAndDisconnect(); ParserMutationCannotAlterOwnedPacket();
     InvalidOwnedPacketRejected(); DeadlineDuringSetupIsNotSubmitted();
-    std::cout << "PASS: 31 recovery/deadline/frame/ownership policy cases; synthetic API only\n"; return 0;
+    LegacyConsumeThenFailureCannotRecommit(); RepeatedLegacyGetConsumesOnce();
+    std::cout << "PASS: 33 recovery/deadline/frame/ownership policy cases; synthetic API only\n"; return 0;
   } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; }
     catch (DWORD error) { std::cerr << "FAIL: unexpected error " << error << '\n'; }
   return 1;

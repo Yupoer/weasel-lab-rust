@@ -29,13 +29,6 @@ class PipeResponseData {
     data_.clear();
     return handler(owned.data(), static_cast<UINT>(owned.size()));
   }
-  // Compatibility for synchronous legacy callers. New asynchronous edits
-  // must use TakeResponseData/Read, not repeated peeks at a client's state.
-  bool Peek(const Handler& handler) const {
-    if (!handler || data_.empty()) return false;
-    auto owned = data_;
-    return handler(owned.data(), static_cast<UINT>(owned.size()));
-  }
  private:
   std::vector<wchar_t> data_;
 };
