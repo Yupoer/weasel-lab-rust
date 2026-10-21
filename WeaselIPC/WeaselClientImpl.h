@@ -18,6 +18,10 @@ class ClientImpl {
   void EndMaintenance();
   bool Echo();
   bool ProcessKeyEvent(KeyEvent const& keyEvent);
+  void ProcessControlKeyEvent(KeyEvent const& keyEvent);
+  PipeResponseData TakeResponseData() { return channel.TakeResponseData(); }
+  ULONGLONG PushRequestBudget(DWORD ms) { return channel.PushRequestBudget(ms); }
+  void RestoreRequestBudget(ULONGLONG previous) { channel.RestoreRequestBudget(previous); }
   bool CommitComposition();
   bool ClearComposition();
   bool SelectCandidateOnCurrentPage(size_t index);
@@ -33,7 +37,8 @@ class ClientImpl {
   void _InitializeClientInfo();
   bool _WriteClientInfo();
 
-  LRESULT _SendMessage(WEASEL_IPC_COMMAND Msg, DWORD wParam, DWORD lParam);
+  LRESULT _SendMessage(WEASEL_IPC_COMMAND Msg, DWORD wParam, DWORD lParam,
+                       bool preserve_response = false);
 
   bool _Connected() const { return channel.Connected(); }
   bool _Active() const { return channel.Connected() && session_id != 0; }

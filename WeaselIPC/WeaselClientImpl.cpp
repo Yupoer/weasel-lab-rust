@@ -74,6 +74,11 @@ bool ClientImpl::ProcessKeyEvent(KeyEvent const& keyEvent) {
   return ret != 0 || channel.Outcome() == PipeRequestOutcome::uncertain;
 }
 
+void ClientImpl::ProcessControlKeyEvent(KeyEvent const& keyEvent) {
+  if (_Active())
+    _SendMessage(WEASEL_IPC_PROCESS_KEY_EVENT, keyEvent, session_id, true);
+}
+
 bool ClientImpl::CommitComposition() {
   if (!_Active())
     return false;
@@ -202,15 +207,30 @@ bool ClientImpl::_WriteClientInfo() {
 
 LRESULT ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
                                  DWORD wParam,
-                                 DWORD lParam) {
+                                 DWORD lParam, bool preserve_response) {
   PipeMessage req{Msg, wParam, lParam};
   const bool management = Msg == WEASEL_IPC_START_SESSION ||
       Msg == WEASEL_IPC_START_MAINTENANCE || Msg == WEASEL_IPC_END_MAINTENANCE ||
       Msg == WEASEL_IPC_SHUTDOWN_SERVER;
-  return TrySessionPipeRequest(channel, session_id, req, management);
+  return TrySessionPipeRequest(channel, session_id, req, management, preserve_response);
 }
 
 Client::Client() : m_pImpl(new ClientImpl()) {}
+
+Client::RequestBudget::RequestBudget(Client& client, DWORD duration_ms)
+    : client_(client), previous_(client.m_pImpl->PushRequestBudget(duration_ms)) {}
+
+Client::RequestBudget::~RequestBudget() {
+  client_.m_pImpl->RestoreRequestBudget(previous_);
+}
+
+Client::ResponseData Client::TakeResponseData() {
+  return m_pImpl->TakeResponseData();
+}
+
+void Client::ProcessControlKeyEvent(KeyEvent const& keyEvent) {
+  m_pImpl->ProcessControlKeyEvent(keyEvent);
+}
 
 Client::~Client() {
   if (m_pImpl)

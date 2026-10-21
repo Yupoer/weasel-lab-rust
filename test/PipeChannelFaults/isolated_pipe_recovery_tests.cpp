@@ -37,12 +37,14 @@ enum class Mode { normal, no_reply, close_after_apply, short_header, odd_body,
                   oversized_body, shutdown_reply, blocked_write };
 class Server {
  public:
-  const std::wstring name = NewName();
+  const std::wstring name;
   Event stop, accepted, applied_event, pending_write, done;
   std::atomic<int> applied{0};
   std::atomic<DWORD> error{ERROR_SUCCESS};
   std::atomic<bool> receipt{false};
-  explicit Server(Mode mode) {
+  explicit Server(Mode mode, std::wstring owned_name = NewName()) : name(std::move(owned_name)) {
+    const std::wstring prefix = L"\\\\.\\pipe\\Codex.Weasel.Isolated.Recovery.20261021.";
+    Check(name.compare(0, prefix.size(), prefix) == 0, "unsafe replacement namespace");
     // FIRST_PIPE_INSTANCE prevents silently attaching to someone else's pipe.
     pipe_ = ::CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE |
@@ -156,6 +158,27 @@ void RecoveryOnNewEndpoint() {
   Check(client.Transact(request) == 7, "new endpoint recovery failed"); client.Disconnect();
   Check(server.done.Wait() && server.applied == 1, "new endpoint applied count changed");
 }
+void RetainedClientRecoversOnOwnedEndpoint() {
+  const std::wstring name = NewName();
+  Client client(std::wstring(name), {300, 300, 300, 2000});
+  auto request = Request();
+  {
+    Server first(Mode::close_after_apply, name);
+    ExpectError(ERROR_BROKEN_PIPE, [&] { client.Transact(request); });
+    Check(first.done.Wait() && first.applied == 1 && !client.Connected() &&
+          client.Outcome() == weasel::PipeRequestOutcome::uncertain,
+          "first mutation replayed or not invalidated");
+  } // old worker drained and owned pipe closed before replacement
+  Server replacement(Mode::normal, name);
+  Check(replacement.applied == 0, "request replayed without explicit submission");
+  // Cooldown policy itself has deterministic fake-clock coverage. Wait past
+  // its endpoint here rather than asserting host scheduling finishes inside it.
+  Check(!replacement.stop.Wait(2100), "replacement unexpectedly stopped");
+  Check(client.Transact(request) == 7, "retained client failed on replaced owned endpoint");
+  client.Disconnect();
+  Check(replacement.done.Wait() && replacement.applied == 1 && replacement.error == ERROR_SUCCESS,
+        "retained client recovery duplicated/lost explicit new mutation");
+}
 void BlockedWriteCancellation() {
   Server server(Mode::blocked_write);
   HANDLE pipe = weasel::Win32DeadlinePipeIo::Open(server.name.c_str());
@@ -178,7 +201,8 @@ int main(int argc, char** argv) {
     AcceptCancellation(); ReadCancellation(); NoReplyDeadline(); DisconnectedMutation();
     Malformed(Mode::short_header, ERROR_INVALID_DATA); Malformed(Mode::odd_body, ERROR_INVALID_DATA);
     Malformed(Mode::oversized_body, ERROR_MORE_DATA); GracefulReply(); RecoveryOnNewEndpoint(); BlockedWriteCancellation();
-    std::cout << "PASS: 10 isolated real-pipe fault/recovery cases; private GUID namespaces only\n"; return 0;
+    RetainedClientRecoversOnOwnedEndpoint();
+    std::cout << "PASS: 11 isolated real-pipe fault/recovery cases; private GUID namespaces only\n"; return 0;
   } catch (DWORD error) { std::cerr << "FAIL: Win32 error " << error << '\n'; }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; }
   return 1;

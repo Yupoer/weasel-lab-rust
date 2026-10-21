@@ -30,7 +30,8 @@ struct Win32DeadlinePipeIo : Win32PipeIo {
 template <class Api = Win32DeadlinePipeIo>
 class PipeDeadline {
  public:
-  explicit PipeDeadline(DWORD budget) : end_(Api::Now() + budget) {}
+  explicit PipeDeadline(DWORD budget, ULONGLONG outer_end = ~ULONGLONG{0})
+      : end_((std::min)(Api::Now() + budget, outer_end)) {}
   DWORD Remaining() const {
     const auto now = Api::Now();
     return now >= end_ ? 0 : static_cast<DWORD>((std::min)(end_ - now,

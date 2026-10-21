@@ -2,6 +2,7 @@
 #include <PipeChannel.h>
 #include <DeadlinePipeIo.h>
 #include <PipeFrame.h>
+#include <PipeResponseData.h>
 
 namespace weasel {
 enum class PipeRequestOutcome { not_sent, completed, uncertain };
@@ -23,7 +24,7 @@ class BoundedPipeClient : public PipeChannel<Msg, Res> {
       : Base(std::move(name)), budgets_(budgets) {}
   ~BoundedPipeClient() { Disconnect(); }
   bool Connect() {
-    PipeDeadline<Api> deadline(budgets_.connect);
+    PipeDeadline<Api> deadline(budgets_.connect, callback_end_);
     try { Ensure(deadline); return true; } catch (DWORD) { Disconnect(); return false; }
   }
   void Disconnect() {
@@ -33,10 +34,22 @@ class BoundedPipeClient : public PipeChannel<Msg, Res> {
     received_body_ = false;
   }
   PipeRequestOutcome Outcome() const { return outcome_; }
-  Res Transact(Msg& message, bool management = false) {
+  ULONGLONG PushRequestBudget(DWORD duration) {
+    const auto previous = callback_end_;
+    callback_end_ = (std::min)(callback_end_, Api::Now() + duration);
+    return previous;
+  }
+  void RestoreRequestBudget(ULONGLONG previous) { callback_end_ = previous; }
+  PipeResponseData TakeResponseData() {
+    auto owned = std::move(response_);
+    response_ = PipeResponseData{};
+    return owned;
+  }
+  Res Transact(Msg& message, bool management = false, bool preserve_response = false) {
     outcome_ = PipeRequestOutcome::not_sent;
     received_body_ = false;
-    PipeDeadline<Api> deadline(management ? budgets_.management : budgets_.request);
+    PipeDeadline<Api> deadline(management ? budgets_.management : budgets_.request,
+                               callback_end_);
     try {
       Ensure(deadline);
       if (this->has_body && (!this->write_stream || !*this->write_stream ||
@@ -45,9 +58,13 @@ class BoundedPipeClient : public PipeChannel<Msg, Res> {
       *reinterpret_cast<Msg*>(this->buffer.get()) = message;
       const DWORD size = static_cast<DWORD>(this->has_body ? this->buff_size : sizeof(Msg));
       if (!deadline.Remaining()) throw DWORD(ERROR_TIMEOUT);
-      outcome_ = PipeRequestOutcome::uncertain;  // the single submission may apply
-      const auto written = DeadlinePipeIo<Api>::Write(this->hpipe, nullptr, deadline,
-                                                       this->buffer.get(), size);
+      const auto written = DeadlinePipeIo<Api>::Run(this->hpipe, nullptr, deadline,
+          [&](OVERLAPPED* operation, DWORD* count) {
+            // Only the actual single Write call changes classification. If
+            // deadline/event setup expires first, no mutation was submitted.
+            outcome_ = PipeRequestOutcome::uncertain;
+            return Api::Write(this->hpipe, this->buffer.get(), size, count, operation);
+          });
       this->ClearBufferStream();
       if (written.error != ERROR_SUCCESS) throw written.error;
       if (written.bytes != size) throw DWORD(ERROR_WRITE_FAULT);
@@ -56,6 +73,7 @@ class BoundedPipeClient : public PipeChannel<Msg, Res> {
       if (read.error != ERROR_SUCCESS && read.error != ERROR_MORE_DATA) throw read.error;
       if (read.bytes != sizeof(response)) throw DWORD(ERROR_INVALID_DATA);
       std::memset(this->buffer.get(), 0, this->buff_size);
+      DWORD body_bytes = 0;
       if (read.error == ERROR_MORE_DATA) {
         // The fixed response header was consumed separately. Limit the body
         // to the remaining wire capacity, rather than accepting an extra header.
@@ -65,7 +83,11 @@ class BoundedPipeClient : public PipeChannel<Msg, Res> {
         if (!ValidPipeBody(this->buffer.get(), read.bytes, this->buff_size - sizeof(Res)))
           throw DWORD(ERROR_INVALID_DATA);
         received_body_ = true;
+        body_bytes = read.bytes;
       }
+      // Replace only after a complete validated reply. Control requests and
+      // failures never erase a previous acknowledged packet awaiting its owner.
+      if (!preserve_response) response_ = PipeResponseData(this->buffer.get(), body_bytes);
       outcome_ = PipeRequestOutcome::completed;
       return response;
     } catch (...) {
@@ -78,7 +100,7 @@ class BoundedPipeClient : public PipeChannel<Msg, Res> {
   }
   template <typename Handler>
   bool HandleResponseData(const Handler& handler) {
-    return received_body_ && Base::HandleResponseData(handler);
+    return response_.Peek(handler);
   }
  private:
   void Ensure(PipeDeadline<Api>& deadline) {
@@ -110,5 +132,7 @@ class BoundedPipeClient : public PipeChannel<Msg, Res> {
   PipeRequestOutcome outcome_ = PipeRequestOutcome::not_sent;
   bool received_body_ = false;
   ULONGLONG retry_after_ = 0;
+  ULONGLONG callback_end_ = ~ULONGLONG{0};
+  PipeResponseData response_;
 };
 }  // namespace weasel
