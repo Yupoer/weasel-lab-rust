@@ -96,6 +96,7 @@ STDAPI WeaselTSF::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClientId) {
 }
 
 STDAPI WeaselTSF::Deactivate() {
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
   m_client.EndSession();
 
   _InitTextEditSink(com_ptr<ITfDocumentMgr>());
@@ -123,6 +124,7 @@ STDAPI WeaselTSF::Deactivate() {
 STDAPI WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
                              TfClientId tfClientId,
                              DWORD dwFlags) {
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
   com_ptr<ITfDocumentMgr> pDocMgrFocus;
   _activateFlags = dwFlags;
 
@@ -170,6 +172,7 @@ ExitError:
 }
 
 STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
   std::wstring _ToggleImeOnOpenClose{};
   RegGetStringValue(HKEY_CURRENT_USER, L"Software\\WeaselLab\\Frontend",
                     L"ToggleImeOnOpenClose", _ToggleImeOnOpenClose);
@@ -184,6 +187,7 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
   return S_OK;
 }
 STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
   _AbortComposition();
   return S_OK;
 }
@@ -237,6 +241,9 @@ void WeaselTSF::_Reconnect() {
 static thread_local unsigned int retry = 0;
 
 bool WeaselTSF::_EnsureServerConnected() {
+  // Nested key callbacks keep their earlier 1500ms deadline; cold activation
+  // shares one provisional 3000ms budget across Echo/reconnect/session setup.
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
   if (!m_client.Echo()) {
     _Reconnect();
     retry++;
