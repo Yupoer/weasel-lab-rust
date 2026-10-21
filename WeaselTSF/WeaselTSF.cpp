@@ -1,6 +1,7 @@
 ﻿#include "stdafx.h"
 
 #include <WeaselIPCData.h>
+#include <WeaselLabLaunch.h>
 #include <thread>
 #include <shellapi.h>
 #include "WeaselTSF.h"
@@ -248,14 +249,9 @@ bool WeaselTSF::_EnsureServerConnected() {
           retry = 0;
           return false;
         }
-        // Never capture the TSF object in a detached worker: it may be
-        // deactivated/destroyed before startup finishes. The next normal TSF
-        // callback reconnects on its own thread through _EnsureServerConnected.
-        std::thread th([dir]() {
-          ShellExecuteW(NULL, L"open", (dir + L"\\start_service.bat").c_str(),
-                        NULL, dir.c_str(), SW_HIDE);
-        });
-        th.detach();
+        // Worker holds its own DLL loader reference and no client/object state.
+        // Reconnection stays in the next apartment-thread callback.
+        weasel_lab::LaunchOwnedServer(dir);
       }
       if (hMutex) {
         CloseHandle(hMutex);

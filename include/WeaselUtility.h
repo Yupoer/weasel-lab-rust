@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <string>
 #include <sstream>
+#include <stdexcept>
 #include <wrl/client.h>
 using namespace Microsoft::WRL;
 
@@ -37,8 +38,23 @@ std::filesystem::path WeaselUserDataPath();
 inline fs::path WeaselLogPath() {
   WCHAR _path[MAX_PATH] = {0};
   // default location
-  ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\WeaselLab\\logs", _path, _countof(_path));
+  const DWORD count = ExpandEnvironmentStringsW(
+      L"%LOCALAPPDATA%\\WeaselLab\\logs", _path, _countof(_path));
+  if (count == 0 || count > _countof(_path) || wcschr(_path, L'%'))
+    throw std::runtime_error("Cannot resolve independent Weasel Lab log root");
   fs::path path = fs::path(_path);
+  const auto drive = path.root_name().wstring();
+  if (!path.is_absolute() || drive.size() != 2 || drive[1] != L':')
+    throw std::runtime_error("Weasel Lab logs require an independent local path");
+  for (auto current = path; !current.empty();) {
+    const auto attributes = GetFileAttributesW(current.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      throw std::runtime_error("Weasel Lab log root cannot contain reparse points");
+    const auto parent = current.parent_path();
+    if (parent == current) break;
+    current = parent;
+  }
   if (!fs::exists(path)) {
     fs::create_directories(path);
   }

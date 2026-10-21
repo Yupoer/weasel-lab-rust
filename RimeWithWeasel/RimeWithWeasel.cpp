@@ -738,14 +738,14 @@ bool RimeWithWeaselHandler::_ShowMessage(Context& ctx, Status& status) {
     else if (m_message_value == "failure") {
       if (GetThreadUILanguage() ==
           MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL))
-        tips = L"有錯誤，請查看日誌 %TEMP%\\rime.weasellab\\rime.weasellab.*.INFO";
+        tips = L"有錯誤，請查看日誌 %LOCALAPPDATA%\\WeaselLab\\logs\\rime.weasellab.*.INFO";
       else if (GetThreadUILanguage() ==
                MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED))
-        tips = L"有错误，请查看日志 %TEMP%\\rime.weasellab\\rime.weasellab.*.INFO";
+        tips = L"有错误，请查看日志 %LOCALAPPDATA%\\WeaselLab\\logs\\rime.weasellab.*.INFO";
       else
         tips =
             L"There is an error, please check the logs "
-            L"%TEMP%\\rime.weasellab\\rime.weasellab.*.INFO";
+            L"%LOCALAPPDATA%\\WeaselLab\\logs\\rime.weasellab.*.INFO";
     }
   } else if (m_message_type == "schema") {
     tips = /*L"【" + */ status.schema_name /* + L"】"*/;

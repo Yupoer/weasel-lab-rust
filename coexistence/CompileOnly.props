@@ -4,6 +4,7 @@
        No IME feature, schema, logging or candidate behavior changes. -->
   <ItemDefinitionGroup>
     <ClCompile>
+      <PreprocessorDefinitions Condition="'$(LabCapsOsPassThrough)'=='true'">WEASEL_LAB_CAPS_OS_PASSTHROUGH=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <AdditionalOptions>%(AdditionalOptions) /Z7 /Y-</AdditionalOptions>
     </ClCompile>

@@ -16,6 +16,7 @@
   "preserved_key_guid": "{DABC8CD3-558E-4221-B267-00E85473E719}",
   "pipe_prefix": "WeaselLabNamedPipe",
   "window_class": "WeaselLabIPCWindow_1.0",
+  "startup_gate": "Local\\WeaselLabStartupGate",
   "server_mutex_prefix": "(WEASEL-LAB)Furandoru-",
   "deployer_mutex": "WeaselLabDeployerMutex",
   "deployer_exclusive_mutex": "WeaselLabDeployerExclusiveMutex",

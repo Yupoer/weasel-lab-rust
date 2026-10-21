@@ -7,6 +7,7 @@
 #include "CandidateList.h"
 #include <WeaselUtility.h>
 #include <WeaselLabPaths.h>
+#include <WeaselLabLaunch.h>
 
 static const DWORD LANGBARITEMSINK_COOKIE = 0x42424242;
 
@@ -302,11 +303,7 @@ void WeaselTSF::_HandleLangBarMenuSelect(UINT wID) {
       dir = _GetRootDir();
       if (!dir.empty()) {
         if (wID == ID_WEASELTRAY_RERUN_SERVICE) {
-          std::thread th([dir]() {
-            ShellExecuteW(NULL, L"open", (dir + L"\\start_service.bat").c_str(),
-                          NULL, dir.c_str(), SW_HIDE);
-          });
-          th.detach();
+          weasel_lab::LaunchOwnedServer(dir);
         } else
           explore(dir);
       }

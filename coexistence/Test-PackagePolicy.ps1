@@ -50,6 +50,25 @@ Reject 'modified binary prevents ownership preflight' {Test-LabPayload -Manifest
 Reject 'complete payload refuses missing binary' {Test-LabPayload -Manifest $real -Root $payload}
 Check 'receipt-owned partial cleanup may enumerate missing files' (Test-LabPayload -Manifest $real -Root $payload -Installed -AllowMissing)
 Reject 'missing-file tolerance cannot apply to source payload' {Test-LabPayload -Manifest $real -Root $payload -AllowMissing}
+$receiptPath=Get-LabPath $payload '.weasel-lab-install.json'
+$receipt=@{installation_identity=$real.installation_identity;manifest_sha256=(Get-LabManifestDigest $real);manifest=$real;status='complete';completed_operations=@();last_error=$null}
+function Save-TestReceipt {[IO.File]::WriteAllText($receiptPath,($receipt|ConvertTo-Json -Depth 16))}
+Save-TestReceipt
+Reject 'public complete receipt preflight rejects missing binary' {Get-LabOwnedReceipt -Root $payload}
+$receipt.status='installing';Save-TestReceipt
+Check 'public installing receipt preflight permits missing owned binary' ((Get-LabOwnedReceipt -Root $payload).status -eq 'installing')
+$receipt.status='uninstalling';Save-TestReceipt
+Check 'public uninstalling receipt preflight permits missing owned binary' ((Get-LabOwnedReceipt -Root $payload).status -eq 'uninstalling')
+$receipt.status='unknown';Save-TestReceipt
+Reject 'public receipt rejects unknown partial status' {Get-LabOwnedReceipt -Root $payload}
+$receipt.status='installing';$receipt.manifest_sha256=('0'*64);Save-TestReceipt
+Reject 'public receipt rejects changed manifest digest' {Get-LabOwnedReceipt -Root $payload}
+$receipt.manifest_sha256=Get-LabManifestDigest $real;Save-TestReceipt
+[IO.File]::WriteAllText((Get-LabPath $payload '.weasel-lab-install.next.json'),(@{installation_identity='foreign';manifest_sha256=$receipt.manifest_sha256;manifest=$real}|ConvertTo-Json -Depth 16))
+Reject 'public receipt rejects foreign pending journal' {Get-LabOwnedReceipt -Root $payload}
+Reject 'uninstall profile-state gate remains failclosed' {Assert-LabUninstallProfileGate}
+$controller=[IO.File]::ReadAllText([IO.Path]::Combine($PSScriptRoot,'Manage-Lab.ps1'))
+Check 'public controller uses the shared receipt preflight' ($controller.Contains('Get-LabOwnedReceipt -Root $context.install_root') -and -not $controller.Contains('Test-LabPayload -Manifest $manifest -Root $context.install_root -Installed'))
 $moduleSource=[IO.File]::ReadAllText([IO.Path]::Combine($PSScriptRoot,'LabPackage.psm1'))
 Check 'native gate is source constant false' ($moduleSource.Contains('$script:ReviewedRuntimeAdapterEnabled=$false'))
 Check 'both hives are preflighted before native COM effects' ($moduleSource.Contains('[Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryHive]::CurrentUser') -and $moduleSource.Contains('Unexpected per-user merged COM registration'))
