@@ -15,7 +15,7 @@ struct Header { DWORD command, wparam, lparam; };
 struct Read { DWORD error, bytes; std::vector<char> data; DWORD elapsed = 0; };
 struct State {
   ULONGLONG now = 0;
-  DWORD error = 0, open_error = 0, write_error = 0, write_elapsed = 0;
+  DWORD error = 0, open_error = 0, write_error = 0, write_elapsed = 0, open_elapsed = 0, event_elapsed = 0;
   DWORD write_bytes = MAXDWORD, wake = WAIT_TIMEOUT, waited = 0;
   int opens = 0, writes = 0, waits = 0, cancels = 0, completes = 0, pipe_closes = 0;
   std::deque<Read> reads;
@@ -26,9 +26,9 @@ struct State {
 struct Api {
   static ULONGLONG Now() { return s.now; }
   static DWORD Error() { return s.error; }
-  static HANDLE Event() { return H(2); }
+  static HANDLE Event() { s.now += s.event_elapsed; return H(2); }
   static void Close(HANDLE h) { if (h == H(1)) ++s.pipe_closes; s.order.push_back("close"); }
-  static HANDLE Open(const wchar_t*) { ++s.opens; s.error = s.open_error; return s.open_error ? INVALID_HANDLE_VALUE : H(1); }
+  static HANDLE Open(const wchar_t*) { ++s.opens; s.now += s.open_elapsed; s.error = s.open_error; return s.open_error ? INVALID_HANDLE_VALUE : H(1); }
   static BOOL MessageMode(HANDLE) { return TRUE; }
   static BOOL BusyWait(const wchar_t*, DWORD timeout) { Check(timeout != 0, "zero timeout became default wait"); s.waited = timeout; s.now += timeout; s.error = ERROR_SEM_TIMEOUT; return FALSE; }
   static DWORD Stopped(HANDLE) { return WAIT_TIMEOUT; }
@@ -206,6 +206,112 @@ void LostCancelReplyRoutesShiftUpToNewSession() {
         s.requests[2].lparam == 22 && s.requests[2].command == 3,
         "following key routed to old session or cancel replayed");
 }
+void QueueBody(const std::wstring& text) {
+  HeaderRead(ERROR_MORE_DATA); auto body = Bytes(text);
+  s.reads.push_back({ERROR_SUCCESS, static_cast<DWORD>(body.size()), body});
+}
+void WholeCallbackDoesNotStackManagementBudget() {
+  Reset(); Client client(L"unused", {1500, 1500, 30000}); auto request = Request();
+  const auto outer = client.PushRequestBudget(100);
+  s.open_elapsed = 10; Check(client.Connect(), "callback connect failed");
+  HeaderRead(ERROR_SUCCESS, 20); client.Transact(request); // Echo
+  client << L"action=session\nsession.client_app=fixture.exe\nsession.client_type=tsf\n.\n";
+  HeaderRead(ERROR_SUCCESS, 50); client.Transact(request, true); // StartSession
+  HeaderRead(ERROR_SUCCESS, 15); client.Transact(request); // final Echo
+  Error(ERROR_TIMEOUT, [&] { client.Transact(request); }); // key applied, reply withheld
+  Check(s.now == 100 && s.waited == 5 && s.writes == 4 && s.opens == 1,
+        "whole callback restarted local/management deadline");
+  Check(client.Outcome() == weasel::PipeRequestOutcome::uncertain,
+        "callback deadline replayed/lost uncertain classification");
+  client.RestoreRequestBudget(outer);
+}
+void NestedDeadlineCannotExtend() {
+  Reset(); Client client(L"unused", {1000, 1000, 30000}); auto request = Request();
+  const auto outer = client.PushRequestBudget(100); s.now = 20;
+  const auto nested = client.PushRequestBudget(500);
+  Error(ERROR_TIMEOUT, [&] { client.Transact(request, true); });
+  Check(s.now == 100 && s.waited == 80, "nested scope extended outer callback");
+  client.RestoreRequestBudget(nested); client.RestoreRequestBudget(outer);
+}
+void NestedShortScopeRestoresAbsoluteOuter() {
+  Reset(); Client client(L"unused", {1000, 1000, 30000}); auto request = Request();
+  const auto outer = client.PushRequestBudget(100); s.now = 10;
+  const auto nested = client.PushRequestBudget(20); s.now = 25;
+  client.RestoreRequestBudget(nested);
+  Error(ERROR_TIMEOUT, [&] { client.Transact(request); });
+  Check(s.now == 100 && s.waited == 75, "scope exit reset relative allowance");
+  client.RestoreRequestBudget(outer);
+}
+void ExpiredCallbackSubmitsNothing() {
+  Reset(); Client client(L"unused"); UINT session = 11; auto request = Request();
+  client.PushRequestBudget(10); s.now = 10;
+  Check(weasel::TrySessionPipeRequest(client, session, request) == 0 && session == 0 &&
+        !s.opens && !s.writes && client.Outcome() == weasel::PipeRequestOutcome::not_sent,
+        "expired callback submitted or retained session");
+}
+void ScopeExitRestoresStandaloneManagementPolicy() {
+  Reset(); Client client(L"unused", {1000, 1000, 30000}); auto request = Request();
+  const auto outer = client.PushRequestBudget(10); HeaderRead(); client.Transact(request);
+  s.now = 20; client.RestoreRequestBudget(outer);
+  Error(ERROR_TIMEOUT, [&] { client.Transact(request, true); });
+  Check(s.waited == 30000 && s.now == 30020, "outside maintenance retained expired callback");
+}
+void ControlReplyDoesNotReplacePendingNormal() {
+  Reset(); Client client(L"unused"); auto request = Request();
+  QueueBody(L"action=commit\ncommit=fixture-A\n.\n"); client.Transact(request);
+  QueueBody(L"action=status\nstatus.ascii_mode=0\n.\n");
+  client.Transact(request, false, true); // Caps control reply is intentionally discarded
+  auto packet = client.TakeResponseData(); int consumed = 0;
+  Check(packet.Read([&](LPWSTR body, DWORD) {
+    ++consumed; return std::wstring(body) == L"action=commit\ncommit=fixture-A\n.\n";
+  }), "control reply replaced pending normal commit");
+  Check(!packet.Read([&](LPWSTR, DWORD) { ++consumed; return true; }) && consumed == 1,
+        "owned response delivered twice");
+}
+void OwnedCommitSurvivesControlFaultRecoveryAndFollowingKey() {
+  Reset(); Client client(L"unused", {100, 100, 100}); UINT session = 11; auto request = Request();
+  QueueBody(L"action=commit\ncommit=fixture-A\n.\n"); client.Transact(request);
+  auto delayed = client.TakeResponseData(); // capture before async RequestEditSession
+  Check(weasel::TrySessionPipeRequest(client, session, request, false, true) == 0 && !session,
+        "control fault retained routable old session");
+  client.Disconnect(); s.now += 2000;
+  QueueBody(L"action=status\nstatus.ascii_mode=0\n.\n"); client.Transact(request, true);
+  QueueBody(L"action=commit\ncommit=fixture-B\n.\n"); client.Transact(request);
+  auto following = client.TakeResponseData();
+  Check(delayed.Read([](LPWSTR body, DWORD) { return std::wstring(body).find(L"fixture-A") != std::wstring::npos; }),
+        "delayed normal commit changed across failure/disconnect/fresh session");
+  Check(following.Read([](LPWSTR body, DWORD) { return std::wstring(body).find(L"fixture-B") != std::wstring::npos; }),
+        "following normal commit replaced its predecessor ownership");
+  Check(delayed.Empty() && following.Empty() && client.TakeResponseData().Empty(),
+        "response remained replayable after move/consume");
+}
+void UnclaimedReplySurvivesControlFailureAndDisconnect() {
+  Reset(); Client client(L"unused", {100, 100, 100}); UINT session = 11; auto request = Request();
+  QueueBody(L"action=commit\ncommit=fixture-A\n.\n"); client.Transact(request);
+  weasel::TrySessionPipeRequest(client, session, request, false, true);
+  client.Disconnect(); auto delayed = client.TakeResponseData();
+  Check(delayed.Read([](LPWSTR body, DWORD) { return std::wstring(body).find(L"fixture-A") != std::wstring::npos; }),
+        "control error erased previously acknowledged unclaimed commit");
+}
+void ParserMutationCannotAlterOwnedPacket() {
+  Reset(); Client client(L"unused"); auto request = Request();
+  QueueBody(L"action=commit\ncommit=fixture-A\n.\n"); client.Transact(request);
+  std::function<bool(LPWSTR, UINT)> mutator = [](LPWSTR body, UINT) { body[0] = L'X'; return true; };
+  Check(client.HandleResponseData(mutator), "legacy peek failed");
+  auto owned = client.TakeResponseData();
+  Check(owned.Read([](LPWSTR body, DWORD) { return body[0] == L'a'; }), "parser mutation escaped private copy");
+}
+void InvalidOwnedPacketRejected() {
+  Error(ERROR_INVALID_DATA, [] { weasel::PipeResponseData invalid("x", 1); });
+  Error(ERROR_INVALID_DATA, [] { weasel::PipeResponseData invalid(nullptr, 2); });
+}
+void DeadlineDuringSetupIsNotSubmitted() {
+  Reset(); Client client(L"unused"); auto request = Request();
+  client.PushRequestBudget(5); s.event_elapsed = 10;
+  Error(ERROR_TIMEOUT, [&] { client.Transact(request); });
+  Check(!s.writes && client.Outcome() == weasel::PipeRequestOutcome::not_sent,
+        "expired event setup falsely classified/submitted a mutation");
+}
 }  // namespace
 int main() {
   try {
@@ -215,7 +321,13 @@ int main() {
     ShutdownBlockedWriteDeadline();
     PendingResponseCompletes(); WaitFailureDrains();
     LostCancelReplyRoutesShiftUpToNewSession();
-    std::cout << "PASS: 20 new recovery/deadline/frame policy cases; synthetic API only\n"; return 0;
+    WholeCallbackDoesNotStackManagementBudget(); NestedDeadlineCannotExtend();
+    NestedShortScopeRestoresAbsoluteOuter(); ExpiredCallbackSubmitsNothing();
+    ScopeExitRestoresStandaloneManagementPolicy(); ControlReplyDoesNotReplacePendingNormal();
+    OwnedCommitSurvivesControlFaultRecoveryAndFollowingKey();
+    UnclaimedReplySurvivesControlFailureAndDisconnect(); ParserMutationCannotAlterOwnedPacket();
+    InvalidOwnedPacketRejected(); DeadlineDuringSetupIsNotSubmitted();
+    std::cout << "PASS: 31 recovery/deadline/frame/ownership policy cases; synthetic API only\n"; return 0;
   } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; }
     catch (DWORD error) { std::cerr << "FAIL: unexpected error " << error << '\n'; }
   return 1;

@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <KeyEvent.h>
+#include <PipeResponseData.h>
 
 #define WEASEL_IPC_WINDOW L"WeaselLabIPCWindow_1.0"
 #define WEASEL_IPC_PIPE_NAME L"WeaselLabNamedPipe"
@@ -104,6 +105,21 @@ class ServerImpl;
 
 class Client {
  public:
+  using ResponseData = PipeResponseData;
+  // Provisional policy constants, pending matched cold-load/TSF pilot data.
+  // A key callback uses InputBudgetMs even when it must create a session.
+  static constexpr DWORD InputBudgetMs = 1500;
+  static constexpr DWORD ActivationBudgetMs = 3000;
+  class RequestBudget {
+   public:
+    RequestBudget(Client& client, DWORD duration_ms);
+    ~RequestBudget();
+    RequestBudget(const RequestBudget&) = delete;
+    RequestBudget& operator=(const RequestBudget&) = delete;
+   private:
+    Client& client_;
+    ULONGLONG previous_;
+  };
   Client();
   virtual ~Client();
 
@@ -125,6 +141,10 @@ class Client {
   bool Echo();
   // 请求服务处理按键消息
   bool ProcessKeyEvent(KeyEvent const& keyEvent);
+  // Best-effort prechain control key; preserve an earlier normal reply even
+  // when this request fails and invalidates the session. No replay.
+  void ProcessControlKeyEvent(KeyEvent const& keyEvent);
+  ResponseData TakeResponseData();
   // 上屏正在編輯的文字
   bool CommitComposition();
   // 清除正在編輯的文字
