@@ -96,6 +96,7 @@ STDAPI WeaselTSF::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClientId) {
 }
 
 STDAPI WeaselTSF::Deactivate() {
+  _InvalidatePendingEditSessions();
   weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
   m_client.EndSession();
 

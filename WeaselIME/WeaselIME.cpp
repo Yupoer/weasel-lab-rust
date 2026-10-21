@@ -356,9 +356,22 @@ void WeaselIME::_SetCompositionWindow(LPINPUTCONTEXT lpIMC) {
 BOOL WeaselIME::ProcessKeyEvent(UINT vKey,
                                 KeyInfo kinfo,
                                 const LPBYTE lpbKeyState) {
+  weasel::Client::RequestBudget budget(m_client, weasel::Client::InputBudgetMs);
   EZDBGONLYLOGGERPRINT(
       "Process key event: vKey = 0x%x, kinfo = 0x%x, HIMC = 0x%x", vKey,
       UINT32(kinfo), m_hIMC);
+
+#if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
+  if (vKey == VK_CAPITAL) {
+    weasel::KeyEvent caps;
+    if (ConvertKeyEvent(vKey, kinfo, lpbKeyState, caps))
+      m_client.ProcessControlKeyEvent(caps);
+    // Preserve Windows Caps/Shift capitalization, including uncertain replies.
+    // The matched engine profile cancels modifier taps before Lua dispatch.
+    // Do not reconnect/start a session or deliver a synthetic keyboard event.
+    return FALSE;
+  }
+#endif
 
   if (!ImmGetOpenStatus(m_hIMC))  // gvim command mode
   {
