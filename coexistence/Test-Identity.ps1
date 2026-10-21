@@ -44,8 +44,14 @@ foreach($p in @('output\install.bat','output\uninstall.bat','output\rime-install
 foreach($entry in @(@('WeaselServer','WeaselLabServer'),@('WeaselDeployer','WeaselLabDeployer'),@('WeaselSetup','WeaselLabSetup'))){
  $p=$entry[0]+'\'+$entry[0]+'.vcxproj';$s=Source $p;$xml=[xml]$s
  Check ($p+' basename') ($s.Contains('<TargetName>'+$entry[1]+'</TargetName>'))
+ foreach($node in $xml.SelectNodes('//*[local-name()="OutputFile"]')){Check ($p+' actual Link.OutputFile '+$node.ParentNode.ParentNode.Condition) ($node.InnerText -eq '$(OutDir)$(TargetName)$(TargetExt)')}
 }
-foreach($p in @('WeaselTSF\WeaselTSF.vcxproj','WeaselIME\WeaselIME.vcxproj')){ $s=Source $p;$xml=[xml]$s;Check ($p+' unique modules') ($s.Contains('<TargetName>weasellab') -and -not $s.Contains('<TargetName>weasel<') -and -not $s.Contains('<TargetName>weasel$('))}
+foreach($p in @('WeaselTSF\WeaselTSF.vcxproj','WeaselIME\WeaselIME.vcxproj')){ $s=Source $p;$xml=[xml]$s;Check ($p+' unique modules') ($s.Contains('<TargetName>weasellab') -and -not $s.Contains('<TargetName>weasel<') -and -not $s.Contains('<TargetName>weasel$('));foreach($node in $xml.SelectNodes('//*[local-name()="OutputFile"]')){Check ($p+' actual Link.OutputFile '+$node.ParentNode.ParentNode.Condition) ($node.InnerText -eq '$(OutDir)$(TargetName)$(TargetExt)')}}
+$languageBar=Source 'WeaselTSF\LanguageBar.cpp'
+Check 'TSF user settings has fixed owned Lab data only' ($languageBar.Contains('GetOwnedLabUserDirectory()') -and -not $languageBar.Contains('%AppData%\\Rime"') -and -not $languageBar.Contains('L"RimeUserDir", dir'))
+Check 'TSF install directory ownership checked before use' ($languageBar.Contains('IsOwnedLabInstallDirectory(fs::path(dir))') -and $languageBar.Contains('dir = _GetRootDir();') -and -not $languageBar.Contains('WOW6432Node'))
+Check 'TSF empty root cannot start a relative script' ((Source 'WeaselTSF\WeaselTSF.cpp').Contains('if (dir.empty()) {'))
+Check 'detached startup does not capture TSF lifetime' (-not (Source 'WeaselTSF\WeaselTSF.cpp').Contains('std::thread th([dir, this]'))
 foreach($p in @('WeaselIME\WeaselIME.rc','WeaselTSF\WeaselTSF.rc','WeaselServer\WeaselServer.rc','WeaselSetup\WeaselSetup.rc')){$b=[IO.File]::ReadAllBytes([IO.Path]::Combine($root,$p));Check ($p+' keeps UTF16 resource encoding') ($b[0] -eq 255 -and $b[1] -eq 254)}
 $oldRegistrySites=0;$oldExeSites=0
 foreach($p in @(& git -C $root ls-files)){
