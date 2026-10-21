@@ -211,7 +211,7 @@ function New-LabPlan {
   # No persistent elevated uninstall command: this host has no durable PS7
   # controller, only an ephemeral user-cache tool runtime. Keep honest metadata
   # and receipts while removal remains failclosed on active/default uncertainty.
-  $uninstallValues=@{DisplayName='Weasel Lab (Experimental)';InstallLocation=$Context.install_root;InstallationIdentity=$script:InstallId}
+  $uninstallValues=@{DisplayName='Weasel Lab';InstallLocation=$Context.install_root;InstallationIdentity=$script:InstallId}
   if($Action -eq 'Install'){
     $ops.Add(@{kind='CreateFreshInstallRoot';path=$Context.install_root})
     foreach($file in $Manifest.files){$ops.Add(@{kind='CopyNewFile';relative=$file.path;path=(Get-LabPath $Context.install_root $file.path);sha256=$file.sha256;bytes=$file.bytes})}

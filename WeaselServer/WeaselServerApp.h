@@ -36,7 +36,7 @@ class WeaselServerApp {
   static bool check_update() {
     // Upstream installers have incompatible product identity and cannot update Lab.
     MessageBoxW(NULL, L"Weasel Lab updates require a separately validated Lab package.",
-                L"Weasel Lab (Experimental)", MB_OK | MB_ICONINFORMATION);
+                L"Weasel Lab", MB_OK | MB_ICONINFORMATION);
     return false;
   }
   static fs::path install_dir() {

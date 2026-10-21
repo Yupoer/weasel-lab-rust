@@ -210,9 +210,9 @@ inline std::wstring get_weasel_ime_name() {
       langId == MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_HONGKONG) ||
       langId == MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SINGAPORE) ||
       langId == MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_MACAU)) {
-    return L"小狼毫實驗版 (Weasel Lab)";
+    return L"小狼毫 (Weasel Lab)";
   } else {
-    return L"Weasel Lab (Experimental)";
+    return L"Weasel Lab";
   }
 }
 
