@@ -38,6 +38,7 @@ foreach($name in $Projects){
 [IO.Directory]::CreateDirectory($out)|Out-Null
 $images=[IO.Path]::Combine($out,'artifacts',$Platform);[IO.Directory]::CreateDirectory($images)|Out-Null
 $empty=[IO.Path]::Combine($out,'empty-userprops');[IO.Directory]::CreateDirectory($empty)|Out-Null
+$temp=[IO.Path]::Combine($out,'temp');[IO.Directory]::CreateDirectory($temp)|Out-Null
 [IO.File]::WriteAllText([IO.Path]::Combine($out,'source-audit.json'),($audit.ToArray()|ConvertTo-Json -Depth 5))
 function Local-Git([string[]]$Arguments){
   $git=[Diagnostics.ProcessStartInfo]::new('git');$git.WorkingDirectory=$source;$git.UseShellExecute=$false;$git.CreateNoWindow=$true;$git.RedirectStandardOutput=$true;$git.RedirectStandardError=$true
@@ -55,7 +56,11 @@ $dependencyInputs=@(foreach($path in [IO.Directory]::EnumerateFiles($deps,'*.lib
   $hash=[Security.Cryptography.SHA256]::Create();try{@{absolute_path=$path;sha256=([BitConverter]::ToString($hash.ComputeHash([IO.File]::ReadAllBytes($path)))).Replace('-','').ToLowerInvariant()}}finally{$hash.Dispose()}
 })
 [IO.File]::WriteAllText([IO.Path]::Combine($out,'build-inputs.json'),(@{source_commit=(Local-Git @('rev-parse','HEAD')).Trim();source_status=(Local-Git @('status','--porcelain'));source_files=$inputs;dependency_libraries=$dependencyInputs;boost_root=$boost;platform=$Platform;stage=$Stage;caps_os_passthrough=$CapsOsPassThrough.IsPresent;outputs_executed=$false}|ConvertTo-Json -Depth 8))
-$msbuild='C:\Program Files\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe'
+$vswhere='C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+if(-not [IO.File]::Exists($vswhere)){throw 'Visual Studio discovery prerequisite missing'}
+$vsInstall=& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath
+if($LASTEXITCODE -ne 0 -or -not $vsInstall){throw 'Microsoft MSBuild prerequisite missing'}
+$msbuild=[IO.Path]::Combine($vsInstall.Trim(),'MSBuild','Current','Bin','MSBuild.exe')
 if(-not [IO.File]::Exists($msbuild)){throw 'Microsoft MSBuild prerequisite missing'}
 $results=[Collections.Generic.List[object]]::new()
 foreach($name in $Projects){
@@ -64,6 +69,7 @@ foreach($name in $Projects){
   $psi=[Diagnostics.ProcessStartInfo]::new($msbuild);$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
   $psi.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden;$psi.WorkingDirectory=$source
   $psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+  $psi.Environment['TEMP']=$temp;$psi.Environment['TMP']=$temp
   $psi.ArgumentList.Add(('/p:LabCapsOsPassThrough='+$CapsOsPassThrough.IsPresent.ToString().ToLowerInvariant()))
   foreach($arg in @([IO.Path]::Combine($source,$name,$name+'.vcxproj'),'/nologo','/m:1','/nr:false','/v:minimal',('/t:'+$target),'/p:Configuration=Release',('/p:Platform='+$Platform),'/p:PlatformToolset=v143','/p:PLATFORM_TOOLSET=v143','/p:WindowsTargetPlatformVersion=10.0.26100.0',('/p:SolutionDir='+$source+'\'),('/p:OutDir='+$images+'\'),('/p:BOOST_ROOT='+$boost),('/p:LabDependencyDir='+$deps),('/p:ForceImportBeforeCppTargets='+[IO.Path]::Combine($PSScriptRoot,'CompileOnly.props')),'/p:BuildProjectReferences=false','/p:ImportDirectoryBuildProps=false','/p:ImportDirectoryBuildTargets=false','/p:PreBuildEventUseInBuild=false','/p:PreLinkEventUseInBuild=false','/p:PostBuildEventUseInBuild=false',('/p:UserRootDir='+$empty+'\'))){$psi.ArgumentList.Add($arg)}
   $started=[DateTime]::UtcNow;$child=[Diagnostics.Process]::Start($psi)
