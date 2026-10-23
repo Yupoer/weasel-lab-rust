@@ -145,11 +145,15 @@ void ClientImpl::UpdateInputPosition(RECT const& rc) {
 }
 
 void ClientImpl::FocusIn() {
+  if (!_Active())
+    return;
   DWORD client_caps = 0; /* TODO */
   _SendMessage(WEASEL_IPC_FOCUS_IN, client_caps, session_id);
 }
 
 void ClientImpl::FocusOut() {
+  if (!_Active())
+    return;
   _SendMessage(WEASEL_IPC_FOCUS_OUT, 0, session_id);
 }
 
@@ -167,7 +171,8 @@ void ClientImpl::StartSession() {
 }
 
 void ClientImpl::EndSession() {
-  _SendMessage(WEASEL_IPC_END_SESSION, 0, session_id);
+  if (_Active())
+    _SendMessage(WEASEL_IPC_END_SESSION, 0, session_id);
   session_id = 0;
 }
 
