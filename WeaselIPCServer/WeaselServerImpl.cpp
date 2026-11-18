@@ -235,7 +235,7 @@ DWORD ServerImpl::OnStartSession(WEASEL_IPC_COMMAND uMsg,
       [this](std::wstring& msg) -> bool {
         *m_requestChannel << msg;
         return true;
-      });
+      }, wParam == kBackgroundSessionStart);
 }
 
 DWORD ServerImpl::OnEndSession(WEASEL_IPC_COMMAND uMsg,

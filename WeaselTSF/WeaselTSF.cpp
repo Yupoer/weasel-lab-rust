@@ -97,7 +97,9 @@ STDAPI WeaselTSF::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClientId) {
 
 STDAPI WeaselTSF::Deactivate() {
   _InvalidatePendingEditSessions();
+#ifndef WEASEL_RUST_TSF
   weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
+#endif
   m_client.EndSession();
 
   _InitTextEditSink(com_ptr<ITfDocumentMgr>());
@@ -111,7 +113,8 @@ STDAPI WeaselTSF::Deactivate() {
 
   _UninitCompartment();
 
-  _UninitThreadMgrEventSink();
+  if (_dwThreadFocusSinkCookie != TF_INVALID_COOKIE)
+    _UninitThreadFocusSink();
 
   _pThreadMgr = NULL;
 
@@ -125,7 +128,9 @@ STDAPI WeaselTSF::Deactivate() {
 STDAPI WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
                              TfClientId tfClientId,
                              DWORD dwFlags) {
+#ifndef WEASEL_RUST_TSF
   weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
+#endif
   com_ptr<ITfDocumentMgr> pDocMgrFocus;
   _activateFlags = dwFlags;
 
@@ -163,7 +168,12 @@ STDAPI WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
   if (!_InitThreadFocusSink())
     goto ExitError;
 
+#ifdef WEASEL_RUST_TSF
+  if (_pTextEditSinkContext && !_IsKeyboardDisabled())
+    m_client.Prepare();
+#else
   _EnsureServerConnected();
+#endif
 
   return S_OK;
 
@@ -173,11 +183,16 @@ ExitError:
 }
 
 STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
+#ifndef WEASEL_RUST_TSF
   weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
+#endif
   std::wstring _ToggleImeOnOpenClose{};
   RegGetStringValue(HKEY_CURRENT_USER, L"Software\\WeaselLab\\Frontend",
                     L"ToggleImeOnOpenClose", _ToggleImeOnOpenClose);
   _isToOpenClose = (_ToggleImeOnOpenClose == L"yes");
+#ifdef WEASEL_RUST_TSF
+  _UpdateLanguageBar(_status);
+#else
   if (m_client.Echo()) {
     m_client.ProcessKeyEvent(0);
     weasel::ResponseParser parser(NULL, NULL, &_status, NULL, &_cand->style());
@@ -185,10 +200,13 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
     if (ok)
       _UpdateLanguageBar(_status);
   }
+#endif
   return S_OK;
 }
 STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
+#ifndef WEASEL_RUST_TSF
   weasel::Client::RequestBudget budget(m_client, weasel::Client::ActivationBudgetMs);
+#endif
   _AbortComposition();
   return S_OK;
 }
@@ -208,6 +226,7 @@ void WeaselTSF::_UninitThreadFocusSink() {
     return;
   if (FAILED(pSource->UnadviseSink(_dwThreadFocusSinkCookie)))
     return;
+  _dwThreadFocusSinkCookie = TF_INVALID_COOKIE;
 }
 
 STDMETHODIMP WeaselTSF::OnActivated(REFCLSID clsid,
@@ -227,6 +246,7 @@ STDMETHODIMP WeaselTSF::OnActivated(REFCLSID clsid,
   return S_OK;
 }
 
+#ifndef WEASEL_RUST_TSF
 void WeaselTSF::_Reconnect() {
   m_client.Disconnect();
   m_client.Connect(NULL);
@@ -271,3 +291,4 @@ bool WeaselTSF::_EnsureServerConnected() {
     return true;
   }
 }
+#endif

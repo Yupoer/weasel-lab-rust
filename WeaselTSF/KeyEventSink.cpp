@@ -3,6 +3,9 @@
 #include "WeaselTSF.h"
 #include <KeyEvent.h>
 #include "CandidateList.h"
+#ifdef WEASEL_RUST_TSF
+#include "ResponseParser.h"
+#endif
 
 #if !defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) || !WEASEL_LAB_CAPS_OS_PASSTHROUGH
 static weasel::KeyEvent prevKeyEvent;
@@ -43,11 +46,13 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     return;
   }
 
+#ifndef WEASEL_RUST_TSF
   // if server connection is Not OK, don't eat it.
   if (!_EnsureServerConnected()) {
     *pfEaten = FALSE;
     return;
   }
+#endif
   weasel::KeyEvent ke;
   GetKeyboardState(_lpbKeyState);
   if (!ConvertKeyEvent(static_cast<UINT>(wParam), lParam, _lpbKeyState, ke)) {
@@ -90,6 +95,11 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     prevfEaten = *pfEaten;
     prevKeyEvent = ke;
 #endif
+#ifdef WEASEL_RUST_TSF
+    auto initial = m_client.TakeInitialResponseData();
+    weasel::ResponseParser parser(NULL, NULL, &_status, NULL, &_cand->style());
+    initial.Read(std::ref(parser));
+#endif
   }
 }
 
@@ -118,7 +128,9 @@ STDAPI WeaselTSF::OnTestKeyDown(ITfContext* pContext,
                                 WPARAM wParam,
                                 LPARAM lParam,
                                 BOOL* pfEaten) {
+#ifndef WEASEL_RUST_TSF
   weasel::Client::RequestBudget budget(m_client, weasel::Client::InputBudgetMs);
+#endif
 #if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
   if (_ProcessLabCapsLock(wParam, lParam, pfEaten))
     return S_OK;
@@ -139,7 +151,9 @@ STDAPI WeaselTSF::OnKeyDown(ITfContext* pContext,
                             WPARAM wParam,
                             LPARAM lParam,
                             BOOL* pfEaten) {
+#ifndef WEASEL_RUST_TSF
   weasel::Client::RequestBudget budget(m_client, weasel::Client::InputBudgetMs);
+#endif
 #if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
   if (_ProcessLabCapsLock(wParam, lParam, pfEaten))
     return S_OK;
@@ -159,7 +173,9 @@ STDAPI WeaselTSF::OnTestKeyUp(ITfContext* pContext,
                               WPARAM wParam,
                               LPARAM lParam,
                               BOOL* pfEaten) {
+#ifndef WEASEL_RUST_TSF
   weasel::Client::RequestBudget budget(m_client, weasel::Client::InputBudgetMs);
+#endif
 #if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
   if (_ProcessLabCapsLock(wParam, lParam, pfEaten))
     return S_OK;
@@ -180,7 +196,9 @@ STDAPI WeaselTSF::OnKeyUp(ITfContext* pContext,
                           WPARAM wParam,
                           LPARAM lParam,
                           BOOL* pfEaten) {
+#ifndef WEASEL_RUST_TSF
   weasel::Client::RequestBudget budget(m_client, weasel::Client::InputBudgetMs);
+#endif
 #if defined(WEASEL_LAB_CAPS_OS_PASSTHROUGH) && WEASEL_LAB_CAPS_OS_PASSTHROUGH
   if (_ProcessLabCapsLock(wParam, lParam, pfEaten))
     return S_OK;

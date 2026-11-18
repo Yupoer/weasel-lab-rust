@@ -1,0 +1,5 @@
+#include "../../include/resource.h"
+
+IDI_WEASEL ICON "../../resource/weasel.ico"
+IDI_EN     ICON "../../resource/en.ico"
+IDI_ZH     ICON "../../resource/zh.ico"

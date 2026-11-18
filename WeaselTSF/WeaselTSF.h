@@ -4,6 +4,9 @@
 #include <WeaselIPC.h>
 #include <WeaselIPCData.h>
 #include <WeaselPendingEdit.h>
+#ifdef WEASEL_RUST_TSF
+#include "RustTsfClient.h"
+#endif
 
 class CCandidateList;
 class CLangBarItemButton;
@@ -147,7 +150,9 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   void _HandleLangBarMenuSelect(UINT wID);
 
   /* IPC */
+#ifndef WEASEL_RUST_TSF
   bool _EnsureServerConnected();
+#endif
 
   /* UI */
   void _UpdateUI(const weasel::Context& ctx, const weasel::Status& status);
@@ -211,7 +216,9 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   void _UninitCompartment();
   HRESULT _HandleCompartment(REFGUID guidCompartment);
 
+#ifndef WEASEL_RUST_TSF
   void _Reconnect();
+#endif
   std::wstring _GetRootDir();
 
   bool isImmersive() const {
@@ -249,7 +256,11 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   BOOL _fCUASWorkaroundTested, _fCUASWorkaroundEnabled;
 
   /* Weasel Related */
+#ifdef WEASEL_RUST_TSF
+  weasel::RustTsfClient m_client;
+#else
   weasel::Client m_client;
+#endif
   DWORD _activateFlags;
 
   /* IME status */

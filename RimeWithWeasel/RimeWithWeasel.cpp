@@ -197,15 +197,16 @@ void RimeWithWeaselHandler::Finalize() {
 }
 
 DWORD RimeWithWeaselHandler::FindSession(WeaselSessionId ipc_id) {
-  if (m_disabled)
+  const auto session = m_session_status_map.find(ipc_id);
+  if (m_disabled || session == m_session_status_map.end())
     return 0;
-  Bool found = rime_api->find_session(to_session_id(ipc_id));
-  DLOG(INFO) << "Find session: session_id = " << to_session_id(ipc_id)
+  Bool found = rime_api->find_session(session->second.session_id);
+  DLOG(INFO) << "Find session: session_id = " << session->second.session_id
              << ", found = " << found;
   return found ? (ipc_id) : 0;
 }
 
-DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
+DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat, bool background) {
   if (m_disabled) {
     DLOG(INFO) << "Trying to resume service.";
     EndMaintenance();
@@ -213,6 +214,8 @@ DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
       return 0;
   }
   RimeSessionId session_id = (RimeSessionId)rime_api->create_session();
+  if (!session_id)
+    return 0;
   if (m_global_ascii_mode) {
     for (const auto& pair : m_session_status_map) {
       if (pair.first) {
@@ -239,16 +242,20 @@ DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
     _LoadSchemaSpecificSettings(ipc_id, schema_id);
     _LoadAppInlinePreeditSet(ipc_id, true);
     _UpdateInlinePreeditStatus(ipc_id);
-    _RefreshTrayIcon(session_id, _UpdateUICallback);
+    if (!background)
+      _RefreshTrayIcon(session_id, _UpdateUICallback);
     session_status.status = status;
     session_status.__synced = false;
     rime_api->free_status(&status);
   }
-  m_ui->style() = session_status.style;
+  if (!background)
+    m_ui->style() = session_status.style;
   // show session's welcome message :-) if any
   if (eat) {
     _Respond(ipc_id, eat);
   }
+  if (background)
+    return ipc_id;
   add_session = true;
   _UpdateUI(ipc_id);
   add_session = false;
@@ -257,15 +264,18 @@ DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
 }
 
 DWORD RimeWithWeaselHandler::RemoveSession(WeaselSessionId ipc_id) {
-  if (m_ui)
-    m_ui->Hide();
-  if (m_disabled)
+  const auto session = m_session_status_map.find(ipc_id);
+  if (m_disabled || session == m_session_status_map.end())
     return 0;
-  DLOG(INFO) << "Remove session: session_id = " << to_session_id(ipc_id);
+  DLOG(INFO) << "Remove session: session_id = " << session->second.session_id;
   // TODO: force committing? otherwise current composition would be lost
-  rime_api->destroy_session(to_session_id(ipc_id));
-  m_session_status_map.erase(ipc_id);
-  m_active_session = 0;
+  rime_api->destroy_session(session->second.session_id);
+  m_session_status_map.erase(session);
+  if (m_active_session == ipc_id) {
+    if (m_ui)
+      m_ui->Hide();
+    m_active_session = 0;
+  }
   return 0;
 }
 
@@ -308,9 +318,11 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
                                             EatLine eat) {
   DLOG(INFO) << "Process key event: keycode = " << keyEvent.keycode
              << ", mask = " << keyEvent.mask << ", ipc_id = " << ipc_id;
-  if (m_disabled)
+  const auto session = m_session_status_map.find(ipc_id);
+  if (m_disabled || session == m_session_status_map.end() ||
+      !rime_api->find_session(session->second.session_id))
     return FALSE;
-  RimeSessionId session_id = to_session_id(ipc_id);
+  RimeSessionId session_id = session->second.session_id;
   // Weasel Lab: Caps Lock never leaves Chinese input. A Caps press returns the
   // session to Chinese mode while the frontend still lets Windows toggle Caps.
   if (keyEvent.keycode == ibus::Caps_Lock) {
@@ -366,8 +378,8 @@ void RimeWithWeaselHandler::ClearComposition(WeaselSessionId ipc_id) {
   if (m_disabled)
     return;
   rime_api->clear_composition(to_session_id(ipc_id));
-  _UpdateUI(ipc_id);
-  m_active_session = ipc_id;
+  if (m_active_session == ipc_id)
+    _UpdateUI(ipc_id);
 }
 
 void RimeWithWeaselHandler::SelectCandidateOnCurrentPage(
@@ -415,6 +427,8 @@ void RimeWithWeaselHandler::FocusIn(DWORD client_caps, WeaselSessionId ipc_id) {
 
 void RimeWithWeaselHandler::FocusOut(DWORD param, WeaselSessionId ipc_id) {
   DLOG(INFO) << "Focus out: ipc_id = " << ipc_id;
+  if (m_active_session != ipc_id)
+    return;
   if (m_ui)
     m_ui->Hide();
   m_active_session = 0;
