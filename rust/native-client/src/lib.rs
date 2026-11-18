@@ -1,0 +1,285 @@
+#![cfg(windows)]
+
+mod peer;
+mod pipe;
+#[cfg(test)]
+mod tests;
+
+use pipe::Pipe;
+use std::ffi::c_void;
+use std::io;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+use weasel_native_protocol::{Frame, Reply, Request, encode, pipe_name};
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HMODULE};
+use windows_sys::Win32::System::LibraryLoader::{
+    FreeLibraryAndExitThread, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
+
+const REQUEST_BUDGET: Duration = Duration::from_millis(120);
+const PENDING: u8 = 0;
+const SUBMITTED: u8 = 1;
+const CANCELLED: u8 = 2;
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug)]
+pub enum RequestError {
+    /// The engine could not have processed this request.
+    Unsent,
+    /// The request may already have changed the engine. Do not replay it.
+    Indeterminate,
+    /// The engine rejected a submitted request. Do not replay it.
+    Rejected(String),
+}
+
+type ResultFrame = Result<Frame, RequestError>;
+
+enum Job {
+    Warm,
+    Notify(Request),
+    Call {
+        request: Request,
+        phase: Arc<AtomicU8>,
+        completion: mpsc::SyncSender<ResultFrame>,
+    },
+}
+
+struct Work {
+    job: Job,
+    deadline: Instant,
+}
+
+struct Queue {
+    inbox: mpsc::Sender<Work>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+pub struct Client {
+    pipe_name: Arc<[u16]>,
+    open_request: Arc<[u8]>,
+    queue: Option<Queue>,
+}
+
+impl Client {
+    pub fn new() -> io::Result<Self> {
+        let path = std::env::current_exe()?;
+        let application = path
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_string_lossy()
+            .to_lowercase();
+        Ok(Self {
+            pipe_name: pipe_name()?.into(),
+            open_request: encode(&Request::Open { application })?.into(),
+            queue: None,
+        })
+    }
+
+    pub fn warm(&mut self) {
+        if let Ok(queue) = self.start() {
+            let _ = queue.inbox.send(Work {
+                job: Job::Warm,
+                deadline: Instant::now() + REQUEST_BUDGET,
+            });
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.notify(Request::Clear);
+    }
+
+    pub fn disarm(&mut self) {
+        self.notify(Request::Disarm);
+    }
+
+    fn notify(&self, request: Request) {
+        if let Some(queue) = &self.queue {
+            let _ = queue.inbox.send(Work {
+                job: Job::Notify(request),
+                deadline: Instant::now() + REQUEST_BUDGET,
+            });
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.queue = None;
+    }
+
+    pub fn request(&mut self, request: Request) -> ResultFrame {
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        let queue = self.start().map_err(|_| RequestError::Unsent)?;
+        let phase = Arc::new(AtomicU8::new(PENDING));
+        let (completion, answer) = mpsc::sync_channel(0);
+        queue
+            .inbox
+            .send(Work {
+                deadline,
+                job: Job::Call {
+                    request,
+                    phase: phase.clone(),
+                    completion,
+                },
+            })
+            .map_err(|_| RequestError::Unsent)?;
+        if let Ok(result) = answer.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            return result;
+        }
+        match phase.compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Err(RequestError::Unsent),
+            Err(_) => Err(RequestError::Indeterminate),
+        }
+    }
+
+    fn start(&mut self) -> io::Result<&Queue> {
+        if let Some(ref queue) = self.queue {
+            return Ok(queue);
+        }
+        let mut module = null_mut();
+        if unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                worker_entry as *const u16,
+                &mut module,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let (inbox, jobs) = mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let worker = Box::into_raw(Box::new(Worker {
+            name: self.pipe_name.clone(),
+            open_request: self.open_request.clone(),
+            jobs,
+            closed: closed.clone(),
+            pipe: None,
+            module,
+        }));
+        WORKERS.fetch_add(1, Ordering::Relaxed);
+        let thread =
+            unsafe { CreateThread(null(), 0, Some(worker_entry), worker.cast(), 0, null_mut()) };
+        if thread.is_null() {
+            let error = io::Error::last_os_error();
+            WORKERS.fetch_sub(1, Ordering::Relaxed);
+            unsafe {
+                drop(Box::from_raw(worker));
+                FreeLibrary(module);
+            }
+            return Err(error);
+        }
+        // The first TSF request can be waiting before this worker has done any pipe I/O.
+        unsafe {
+            SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+            CloseHandle(thread);
+        }
+        Ok(self.queue.insert(Queue { inbox, closed }))
+    }
+}
+
+pub fn workers_alive() -> bool {
+    WORKERS.load(Ordering::Relaxed) != 0
+}
+
+struct Worker {
+    name: Arc<[u16]>,
+    open_request: Arc<[u8]>,
+    jobs: mpsc::Receiver<Work>,
+    closed: Arc<AtomicBool>,
+    pipe: Option<Pipe>,
+    module: HMODULE,
+}
+
+impl Worker {
+    fn run(&mut self) {
+        while let Ok(Work { job, deadline }) = self.jobs.recv() {
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            match job {
+                Job::Warm => {
+                    self.prepare(deadline);
+                }
+                Job::Notify(request) => {
+                    if let Some(pipe) = &mut self.pipe {
+                        let result = encode(&request)
+                            .and_then(|request| pipe.exchange(&request, deadline, || true));
+                        if !matches!(result, Ok(Some(Reply::Input(_)))) {
+                            self.pipe = None;
+                        }
+                    }
+                }
+                Job::Call {
+                    request,
+                    phase,
+                    completion,
+                } => {
+                    let result = self.call(request, &phase, deadline);
+                    if completion.send(result).is_err()
+                        && phase.load(Ordering::Acquire) == SUBMITTED
+                    {
+                        self.pipe = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn prepare(&mut self, deadline: Instant) -> Option<&mut Pipe> {
+        if self.pipe.is_none() {
+            let mut pipe = Pipe::open(&self.name, deadline).ok()?;
+            if !matches!(
+                pipe.exchange(&self.open_request, deadline, || true),
+                Ok(Some(Reply::Input(_)))
+            ) {
+                return None;
+            }
+            self.pipe = Some(pipe);
+        }
+        self.pipe.as_mut()
+    }
+
+    fn call(&mut self, request: Request, phase: &AtomicU8, deadline: Instant) -> ResultFrame {
+        if phase.load(Ordering::Acquire) == CANCELLED {
+            return Err(RequestError::Unsent);
+        }
+        let request = encode(&request).map_err(|_| RequestError::Unsent)?;
+        let pipe = self.prepare(deadline).ok_or(RequestError::Unsent)?;
+        match pipe.exchange(&request, deadline, || {
+            phase
+                .compare_exchange(PENDING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        }) {
+            Ok(Some(Reply::Input(result))) => Ok(result),
+            Ok(None) => Err(RequestError::Unsent),
+            Ok(Some(Reply::Error(message))) => {
+                self.pipe = None;
+                Err(RequestError::Rejected(message))
+            }
+            Err(_) | Ok(Some(Reply::Control(_))) => {
+                self.pipe = None;
+                Err(RequestError::Indeterminate)
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn worker_entry(argument: *mut c_void) -> u32 {
+    let mut worker = unsafe { Box::from_raw(argument.cast::<Worker>()) };
+    worker.run();
+    let module = worker.module;
+    drop(worker);
+    WORKERS.fetch_sub(1, Ordering::Relaxed);
+    unsafe { FreeLibraryAndExitThread(module, 0) };
+}

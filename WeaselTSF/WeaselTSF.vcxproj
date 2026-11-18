@@ -513,6 +513,18 @@
   <ItemGroup>
     <ResourceCompile Include="WeaselTSF.rc" />
   </ItemGroup>
+  <ItemGroup Condition="'$(WeaselRustLib)'!=''">
+    <ClCompile Include="RustTsfClient.cpp" />
+    <ClInclude Include="RustTsfClient.h" />
+  </ItemGroup>
+  <ItemDefinitionGroup Condition="'$(WeaselRustLib)'!=''">
+    <ClCompile>
+      <PreprocessorDefinitions>WEASEL_RUST_TSF=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(WeaselRustLib);ws2_32.lib;dbghelp.lib;ntdll.lib;userenv.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

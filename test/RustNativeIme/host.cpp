@@ -1,0 +1,535 @@
+#include <windows.h>
+#include <msctf.h>
+#include <wrl/client.h>
+#include <wrl/implements.h>
+
+#include <filesystem>
+#include <iostream>
+#include <latch>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::Make;
+
+constexpr CLSID kTipClsid{0x60d6a742, 0xde98, 0x458d, {0x97, 0x9a, 0xdc, 0xef, 0xf2, 0x20, 0x7b, 0x8d}};
+constexpr GUID kInputModeItem{0x2c77a81e, 0x41cc, 0x4178, {0xa3, 0xa7, 0x5f, 0x8a, 0x98, 0x75, 0x68, 0xe6}};
+constexpr wchar_t kPreedit[] = L"\u3105\u311a";
+constexpr int kLongSyllables = 24;
+constexpr wchar_t kLongCandidate[] = L"\u9577\u53e5\u6e2c\u8a66";
+constexpr wchar_t kLuaCandidate[] = L"\u5df4";
+constexpr wchar_t kDictionaryCandidate[] = L"\u516b";
+
+void require(HRESULT result, const char* operation) {
+  if (FAILED(result)) {
+    std::cerr << operation << " HRESULT=0x" << std::hex << result << '\n';
+    throw std::runtime_error(operation);
+  }
+}
+
+void check(bool condition, const char* assertion) {
+  if (!condition) throw std::runtime_error(assertion);
+}
+
+void pump_messages() {
+  MSG message{};
+  while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+}
+
+void verify_server(DWORD expected_pid) {
+  wchar_t user[257]{};
+  DWORD units = static_cast<DWORD>(std::size(user));
+  DWORD session_id = 0;
+  if (!GetUserNameW(user, &units) || !ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
+    throw std::system_error(GetLastError(), std::system_category(), "Identify test account");
+  }
+  check(_wcsicmp(user, L"CodexSandboxOffline") == 0, "Run only as CodexSandboxOffline");
+  const std::wstring name = L"\\\\.\\pipe\\WeaselRust.v1." + std::to_wstring(session_id) + L".codexsandboxoffline";
+  HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (pipe == INVALID_HANDLE_VALUE) {
+    throw std::system_error(GetLastError(), std::system_category(), "Connect to the sandbox Rust pipe");
+  }
+  ULONG actual_pid = 0;
+  const BOOL found = GetNamedPipeServerProcessId(pipe, &actual_pid);
+  const DWORD error = found ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(pipe);
+  if (!found) throw std::system_error(error, std::system_category(), "Identify Rust pipe server");
+  check(expected_pid == actual_pid, "The Rust pipe belongs to a different process");
+}
+
+// TSF rejects subscription by an unregistered TIP. Capture the actual sink the
+// TIP advises and leave the surrounding document and UI services with Windows.
+class DirectThreadMgr final : public ITfThreadMgr, public ITfKeystrokeMgr {
+  ComPtr<ITfThreadMgr> manager_;
+  ULONG refs_ = 1;
+
+ public:
+  ComPtr<ITfKeyEventSink> sink;
+
+  explicit DirectThreadMgr(ITfThreadMgr* manager) : manager_(manager) {}
+
+  STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+    if (iid == IID_IUnknown || iid == __uuidof(ITfThreadMgr)) {
+      *out = static_cast<ITfThreadMgr*>(this);
+    } else if (iid == __uuidof(ITfKeystrokeMgr)) {
+      *out = static_cast<ITfKeystrokeMgr*>(this);
+    } else {
+      return manager_->QueryInterface(iid, out);
+    }
+    AddRef();
+    return S_OK;
+  }
+
+  STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG remaining = --refs_;
+    if (remaining == 0) delete this;
+    return remaining;
+  }
+
+  STDMETHODIMP GetFocus(ITfDocumentMgr** document) override { return manager_->GetFocus(document); }
+  STDMETHODIMP GetGlobalCompartment(ITfCompartmentMgr** compartment) override {
+    return manager_->GetGlobalCompartment(compartment);
+  }
+  STDMETHODIMP AdviseKeyEventSink(TfClientId, ITfKeyEventSink* events, BOOL) override {
+    sink = events;
+    return S_OK;
+  }
+  STDMETHODIMP UnadviseKeyEventSink(TfClientId) override {
+    sink.Reset();
+    return S_OK;
+  }
+
+#define NOT_USED(name, ...) STDMETHODIMP name(__VA_ARGS__) override { return E_NOTIMPL; }
+  NOT_USED(Activate, TfClientId*)
+  NOT_USED(Deactivate)
+  NOT_USED(CreateDocumentMgr, ITfDocumentMgr**)
+  NOT_USED(EnumDocumentMgrs, IEnumTfDocumentMgrs**)
+  NOT_USED(SetFocus, ITfDocumentMgr*)
+  NOT_USED(AssociateFocus, HWND, ITfDocumentMgr*, ITfDocumentMgr**)
+  NOT_USED(IsThreadFocus, BOOL*)
+  NOT_USED(GetFunctionProvider, REFCLSID, ITfFunctionProvider**)
+  NOT_USED(EnumFunctionProviders, IEnumTfFunctionProviders**)
+  NOT_USED(GetForeground, CLSID*)
+  NOT_USED(TestKeyDown, WPARAM, LPARAM, BOOL*)
+  NOT_USED(TestKeyUp, WPARAM, LPARAM, BOOL*)
+  NOT_USED(KeyDown, WPARAM, LPARAM, BOOL*)
+  NOT_USED(KeyUp, WPARAM, LPARAM, BOOL*)
+  NOT_USED(GetPreservedKey, ITfContext*, const TF_PRESERVEDKEY*, GUID*)
+  NOT_USED(IsPreservedKey, REFGUID, const TF_PRESERVEDKEY*, BOOL*)
+  NOT_USED(PreserveKey, TfClientId, REFGUID, const TF_PRESERVEDKEY*, const WCHAR*, ULONG)
+  NOT_USED(UnpreserveKey, REFGUID, const TF_PRESERVEDKEY*)
+  NOT_USED(SetPreservedKeyDescription, REFGUID, const WCHAR*, ULONG)
+  NOT_USED(GetPreservedKeyDescription, REFGUID, BSTR*)
+  NOT_USED(SimulatePreservedKey, ITfContext*, REFGUID, BOOL*)
+#undef NOT_USED
+};
+
+using ClassicCom = Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>;
+
+class ReadDocument final : public Microsoft::WRL::RuntimeClass<ClassicCom, ITfEditSession> {
+  ComPtr<ITfContext> context_;
+
+ public:
+  wchar_t text[128]{};
+  ULONG length = 0;
+  bool composing = false;
+
+  explicit ReadDocument(ITfContext* context) : context_(context) {}
+
+  STDMETHODIMP DoEditSession(TfEditCookie cookie) override {
+    ComPtr<ITfRange> range;
+    HRESULT result = context_->GetStart(cookie, &range);
+    if (FAILED(result)) return result;
+    ComPtr<ITfRange> end;
+    result = context_->GetEnd(cookie, &end);
+    if (FAILED(result)) return result;
+    result = range->ShiftEndToRange(cookie, end.Get(), TF_ANCHOR_END);
+    if (FAILED(result)) return result;
+    result = range->GetText(cookie, 0, text, static_cast<ULONG>(std::size(text)), &length);
+    if (FAILED(result)) return result;
+    ComPtr<ITfContextComposition> compositions;
+    result = context_.As(&compositions);
+    if (FAILED(result)) return result;
+    ComPtr<IEnumITfCompositionView> enumerator;
+    result = compositions->EnumCompositions(&enumerator);
+    if (FAILED(result)) return result;
+    ComPtr<ITfCompositionView> composition;
+    ULONG count = 0;
+    result = enumerator->Next(1, &composition, &count);
+    composing = count == 1;
+    return result;
+  }
+};
+
+class CandidateObserver final : public Microsoft::WRL::RuntimeClass<ClassicCom, ITfUIElementSink> {
+ public:
+  std::optional<DWORD> element;
+  bool updated = false;
+
+  STDMETHODIMP BeginUIElement(DWORD id, BOOL* show) override {
+    element = id;
+    updated = false;
+    *show = FALSE;
+    return S_OK;
+  }
+  STDMETHODIMP UpdateUIElement(DWORD id) override {
+    if (element == id) updated = true;
+    return S_OK;
+  }
+  STDMETHODIMP EndUIElement(DWORD id) override {
+    if (element == id) element.reset();
+    return S_OK;
+  }
+};
+
+class TextEditObserver final : public Microsoft::WRL::RuntimeClass<ClassicCom, ITfTextEditSink> {
+ public:
+  unsigned changes = 0;
+  HRESULT status = S_OK;
+
+  STDMETHODIMP OnEndEdit(ITfContext*, TfEditCookie, ITfEditRecord* record) override {
+    ComPtr<IEnumTfRanges> ranges;
+    auto result = record->GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, nullptr, 0, &ranges);
+    if (result == S_OK) {
+      ComPtr<ITfRange> range;
+      result = ranges->Next(1, &range, nullptr);
+      if (result == S_OK) ++changes;
+    }
+    if (FAILED(result)) status = result;
+    return FAILED(result) ? result : S_OK;
+  }
+};
+
+struct KeyResult {
+  bool tested;
+  bool eaten;
+};
+
+struct Keys {
+  ITfKeyEventSink* sink;
+  ITfContext* context;
+
+  KeyResult send(WPARAM key, UINT scan, bool up) const {
+    const LPARAM code = static_cast<LPARAM>((up ? 0xc0000000u : 0) | (scan << 16) | 1);
+    BOOL tested = FALSE;
+    BOOL eaten = FALSE;
+    if (up) {
+      require(sink->OnTestKeyUp(context, key, code, &tested), "OnTestKeyUp");
+      if (tested) require(sink->OnKeyUp(context, key, code, &eaten), "OnKeyUp");
+    } else {
+      require(sink->OnTestKeyDown(context, key, code, &tested), "OnTestKeyDown");
+      if (tested) require(sink->OnKeyDown(context, key, code, &eaten), "OnKeyDown");
+    }
+    pump_messages();
+    return {tested != FALSE, eaten != FALSE};
+  }
+
+  KeyResult tap(WPARAM key, UINT scan) const {
+    const auto down = send(key, scan, false);
+    send(key, scan, true);
+    return down;
+  }
+
+  void assert_handled(WPARAM key, UINT scan, const char* assertion) const {
+    const auto result = tap(key, scan);
+    check(result.tested && result.eaten, assertion);
+  }
+
+  void compose() const {
+    assert_handled('1', 0x02, "Mandarin must handle 1");
+    assert_handled('8', 0x09, "Mandarin must handle 8");
+  }
+
+  void assert_passthrough(WPARAM key, UINT scan, const char* assertion) const {
+    const auto down = send(key, scan, false);
+    const auto up = send(key, scan, true);
+    check(!down.tested && !down.eaten && !up.tested && !up.eaten, assertion);
+  }
+};
+
+void assert_document(ITfContext* context, TfClientId client, std::wstring_view expected,
+                     bool composing, const char* assertion) {
+  auto read = Make<ReadDocument>(context);
+  check(read != nullptr, "Allocate document read edit session");
+  HRESULT edit = E_PENDING;
+  require(context->RequestEditSession(client, read.Get(), TF_ES_SYNC | TF_ES_READ, &edit), "Request document read");
+  require(edit, "Read TSF range and composition");
+  if (std::wstring_view(read->text, read->length) != expected || read->composing != composing) {
+    std::cerr << "Composition: " << std::boolalpha << read->composing << "; document UTF-16 ("
+              << std::dec << read->length << "):";
+    for (ULONG i = 0; i < read->length; ++i) std::cerr << ' ' << std::hex << static_cast<unsigned>(read->text[i]);
+    std::cerr << '\n';
+    throw std::runtime_error(assertion);
+  }
+}
+
+std::wstring take_bstr(BSTR string) {
+  std::wstring value(string, SysStringLen(string));
+  SysFreeString(string);
+  return value;
+}
+
+std::wstring candidate_text(ITfCandidateListUIElement* list, UINT index) {
+  BSTR string = nullptr;
+  require(list->GetString(index, &string), "Read candidate text via TSF UI");
+  return take_bstr(string);
+}
+
+UINT candidate_count(ITfCandidateListUIElement* list) {
+  UINT count = 0;
+  require(list->GetCount(&count), "Count the Rime candidates");
+  return count;
+}
+
+void assert_mode(ITfLangBarItemButton* button, std::wstring_view expected, const char* assertion) {
+  BSTR string = nullptr;
+  require(button->GetText(&string), "Read the TSF language bar mode");
+  check(take_bstr(string) == expected, assertion);
+}
+
+void verify_document(IClassFactory* factory, bool inline_preedit) {
+  ComPtr<ITfTextInputProcessorEx> tip;
+  require(factory->CreateInstance(nullptr, IID_PPV_ARGS(&tip)), "Create Rust TIP instance");
+
+  ComPtr<ITfThreadMgrEx> manager;
+  require(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
+                          IID_PPV_ARGS(&manager)), "Create real Windows TSF thread manager");
+  constexpr DWORD flags = TF_TMAE_NOACTIVATETIP | TF_TMAE_NOACTIVATEKEYBOARDLAYOUT | TF_TMAE_UIELEMENTENABLEDONLY;
+  TfClientId client = 0;
+  require(manager->ActivateEx(&client, flags), "Activate private TSF thread manager");
+  ComPtr<ITfDocumentMgr> document;
+  require(manager->CreateDocumentMgr(&document), "Create TSF document manager");
+  ComPtr<ITfContext> context;
+  TfEditCookie context_id = 0;
+  require(document->CreateContext(client, 0, nullptr, &context, &context_id), "Create TSF document context");
+  require(document->Push(context.Get()), "Push TSF document context");
+  require(manager->SetFocus(document.Get()), "Focus TSF document context");
+
+  ComPtr<ITfClientId> clients;
+  require(manager.As(&clients), "Query ITfClientId");
+  TfClientId tip_id = 0;
+  require(clients->GetClientId(kTipClsid, &tip_id), "Get the unregistered TIP's process-local client ID");
+  ComPtr<ITfUIElementMgr> ui;
+  require(manager.As(&ui), "Query real TSF ITfUIElementMgr");
+  ComPtr<ITfSource> source;
+  require(manager.As(&source), "Query TSF ITfSource");
+  auto observer = Make<CandidateObserver>();
+  check(observer != nullptr, "Allocate candidate observer");
+  DWORD ui_cookie = 0;
+  require(source->AdviseSink(__uuidof(ITfUIElementSink), observer.Get(), &ui_cookie), "Observe private TSF candidate UI");
+  ComPtr<ITfSource> context_source;
+  require(context.As(&context_source), "Query TSF document source");
+  auto edits = Make<TextEditObserver>();
+  check(edits != nullptr, "Allocate text edit observer");
+  DWORD edit_cookie = 0;
+  require(context_source->AdviseSink(__uuidof(ITfTextEditSink), edits.Get(), &edit_cookie), "Observe TSF document text changes");
+
+  auto* direct = new DirectThreadMgr(manager.Get());
+  ComPtr<ITfThreadMgr> bridge;
+  bridge.Attach(direct);
+  require(tip->ActivateEx(bridge.Get(), tip_id, flags), "Activate Rust TIP without registration");
+  check(direct->sink != nullptr, "Rust TIP did not advise a key event sink");
+  require(direct->sink->OnSetFocus(TRUE), "Notify Rust TIP of document focus");
+  const Keys keys{direct->sink.Get(), context.Get()};
+  const auto candidate_list = [&] {
+    check(observer->element.has_value(), "TSF did not publish the Rime candidate list");
+    check(observer->updated, "TSF did not tell the host to update the candidate list");
+    ComPtr<ITfUIElement> element;
+    require(ui->GetUIElement(*observer->element, &element), "Read the candidate element from TSF");
+    ComPtr<ITfCandidateListUIElement> list;
+    require(element.As(&list), "Read the candidate list from the UI element");
+    return list;
+  };
+
+  std::wstring committed;
+  const auto assert_preedit = [&](std::wstring_view preedit, const char* assertion) {
+    auto expected = committed;
+    if (inline_preedit) expected += preedit;
+    assert_document(context.Get(), client, expected, inline_preedit, assertion);
+  };
+  const auto assert_external_edits = [&](unsigned expected, const char* assertion) {
+    require(edits->status, "Observe text updates at the TSF document");
+    if (!inline_preedit && edits->changes != expected) {
+      std::cerr << "Host text changes: " << edits->changes << "; expected: " << expected << '\n';
+      throw std::runtime_error(assertion);
+    }
+  };
+
+  keys.assert_handled('1', 0x02, "Mandarin must handle the unfinished syllable");
+  if (observer->element) {
+    check(candidate_count(candidate_list().Get()) == 0, "The unfinished syllable must not have candidates yet");
+  }
+  keys.assert_handled('8', 0x09, "Mandarin must handle 8");
+  std::wstring long_preedit = kPreedit;
+  for (int i = 1; i < kLongSyllables; ++i) {
+    keys.compose();
+    long_preedit += kPreedit;
+  }
+  assert_preedit(long_preedit, "48 pending Zhuyin symbols did not respect the configured host preedit mode");
+  assert_external_edits(0, "Pending external preedit caused host text changes");
+  {
+    auto list = candidate_list();
+    check(candidate_count(list.Get()) == 1 && candidate_text(list.Get(), 0) == kLongCandidate,
+          "The long sequence must offer the fixture's Chinese phrase");
+  }
+  keys.assert_handled(VK_RETURN, 0x1c, "Enter must commit the long Chinese phrase");
+  committed = kLongCandidate;
+  assert_document(context.Get(), client, committed, false, "Enter did not commit the Chinese phrase exactly once");
+  assert_external_edits(1, "Enter must make exactly one host text change");
+  check(!observer->element, "Candidate UI stayed open after Enter");
+
+  keys.compose();
+  assert_preedit(kPreedit, "18 did not respect the configured host preedit mode");
+  ComPtr<ITfLangBarItemMgr> language_bar;
+  require(manager.As(&language_bar), "Query real TSF ITfLangBarItemMgr");
+  ComPtr<ITfLangBarItem> mode_item;
+  require(language_bar->GetItem(kInputModeItem, &mode_item), "Get the TIP's input mode from TSF");
+  TF_LANGBARITEMINFO mode_info{};
+  require(mode_item->GetInfo(&mode_info), "Read the TSF input mode owner");
+  check(mode_info.clsidService == kTipClsid, "The TSF input mode belongs to a different TIP");
+  ComPtr<ITfLangBarItemButton> mode;
+  require(mode_item.As(&mode), "Query the TSF input mode button");
+  assert_mode(mode.Get(), L"\u4e2d", "TSF input mode must read Mandarin after composition");
+  keys.assert_passthrough(VK_CAPITAL, 0x3a, "Caps Lock must pass through in Mandarin mode");
+  assert_preedit(kPreedit, "Caps Lock changed the active Mandarin composition");
+  keys.send(VK_SHIFT, 0x2a, false);
+  keys.assert_passthrough(VK_CAPITAL, 0x3a, "Caps Lock must pass through while Shift is held");
+  keys.send(VK_SHIFT, 0x2a, true);
+  assert_preedit(kPreedit, "Shift with Caps Lock must not switch modes or commit");
+  check(!keys.send(VK_CAPITAL, 0x3a, false).tested, "Caps Lock down must pass through before Shift");
+  keys.send(VK_SHIFT, 0x2a, false);
+  check(!keys.send(VK_CAPITAL, 0x3a, true).tested, "Caps Lock up must pass through while Shift is held");
+  keys.send(VK_SHIFT, 0x2a, true);
+  assert_preedit(kPreedit, "Caps Lock release during Shift must disarm the tap");
+  assert_external_edits(1, "Caps Lock or composing made an extra host text change");
+  auto list = candidate_list();
+  check(candidate_count(list.Get()) == 2, "The fixture must offer one dictionary and one Lua candidate");
+  const auto first = candidate_text(list.Get(), 0);
+  const auto second = candidate_text(list.Get(), 1);
+  check((first == kLuaCandidate && second == kDictionaryCandidate) ||
+        (first == kDictionaryCandidate && second == kLuaCandidate), "TSF candidate texts must include Lua and dictionary entries");
+  UINT selected = 0;
+  require(list->GetSelection(&selected), "Read Rime's active candidate");
+  if (candidate_text(list.Get(), selected) != kLuaCandidate) {
+    const auto next = keys.tap(VK_DOWN, 0x150);
+    check(next.tested && next.eaten, "Down must move selection in the Rime candidate list");
+    require(list->GetSelection(&selected), "Read Rime's selection after Down");
+    check(candidate_text(list.Get(), selected) == kLuaCandidate, "Down did not select the Lua candidate");
+  }
+  keys.assert_handled(VK_SPACE, 0x39, "Space must commit the active candidate");
+  committed += kLuaCandidate;
+  assert_document(context.Get(), client, committed, false, "Space did not commit the Lua candidate exactly once");
+  assert_external_edits(2, "Space must make exactly one host text change");
+  check(!observer->element.has_value(), "Candidate UI stayed open after commit");
+
+  keys.tap(VK_SHIFT, 0x2a);
+  assert_mode(mode.Get(), L"\u82f1", "TSF input mode must read ASCII immediately after Left Shift");
+  keys.assert_passthrough('A', 0x1e, "Latin A must pass through after lone Left Shift");
+  keys.assert_passthrough('1', 0x02, "1 must pass through after lone Left Shift");
+  keys.assert_passthrough(VK_CAPITAL, 0x3a, "Caps Lock must pass through in ASCII mode");
+  keys.assert_passthrough('1', 0x02, "Caps Lock toggled ASCII mode");
+  assert_document(context.Get(), client, committed, false, "ASCII or Caps Lock unexpectedly edited the document");
+
+  keys.tap(VK_SHIFT, 0x36);
+  assert_mode(mode.Get(), L"\u4e2d", "TSF input mode must read Mandarin immediately after Right Shift");
+  keys.compose();
+  assert_preedit(kPreedit, "Lone Right Shift did not restore Mandarin composition");
+  list = candidate_list();
+  require(list->GetSelection(&selected), "Read the candidate before Shift commit_text");
+  committed += candidate_text(list.Get(), selected);
+  keys.tap(VK_SHIFT, 0x2a);
+  assert_document(context.Get(), client, committed, false, "Shift commit_text must commit the active candidate once");
+  assert_external_edits(3, "Shift commit_text must make exactly one host text change");
+  keys.assert_passthrough('1', 0x02, "Shift commit_text must still leave the next key in ASCII mode");
+
+  keys.tap(VK_SHIFT, 0x36);
+  keys.compose();
+  check(observer->element.has_value(), "TSF candidate list must be active before Escape");
+  keys.assert_handled(VK_ESCAPE, 0x01, "Escape must cancel Mandarin composition");
+  assert_document(context.Get(), client, committed, false, "Escape changed the committed text");
+  assert_external_edits(3, "Escape must cancel external preedit without a host text change");
+  check(!observer->element, "Candidate UI stayed open after Escape");
+  std::cout << "preedit=" << (inline_preedit ? "inline" : "external")
+            << " long_zhuyin=verified dictionary_and_lua_candidates=verified"
+               " enter_commit_once=verified space_commit_once=verified escape_cancel=verified\n";
+  std::cout << "left_shift_ascii=verified right_shift_mandarin=verified caps_passthrough_both_modes=verified"
+               " shift_caps_did_not_toggle=verified shift_commit_text_once=verified language_bar_mode_text=verified\n";
+
+  require(direct->sink->OnSetFocus(FALSE), "Notify Rust TIP of document blur");
+  require(tip->Deactivate(), "Deactivate Rust TIP");
+  require(source->UnadviseSink(ui_cookie), "Unadvise candidate observer");
+  require(context_source->UnadviseSink(edit_cookie), "Unadvise text edit observer");
+  require(document->Pop(TF_POPF_ALL), "Pop test TSF document");
+  require(manager->Deactivate(), "Deactivate private TSF thread manager");
+}
+
+void verify_ime(const std::filesystem::path& path, bool inline_preedit) {
+  check(path.is_absolute(), "Pass an absolute Rust TIP DLL path");
+  const HMODULE module = LoadLibraryExW(path.c_str(), nullptr,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!module) throw std::system_error(GetLastError(), std::system_category(), "Load exact Rust TIP DLL");
+  using ClassObject = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
+  using CanUnload = HRESULT(STDAPICALLTYPE*)();
+  const auto get_factory = reinterpret_cast<ClassObject>(GetProcAddress(module, "DllGetClassObject"));
+  const auto can_unload = reinterpret_cast<CanUnload>(GetProcAddress(module, "DllCanUnloadNow"));
+  check(get_factory != nullptr && can_unload != nullptr, "Find the Rust TIP COM exports");
+  check(can_unload() == S_OK, "An unused Rust TIP must be unloadable");
+  ComPtr<IClassFactory> factory;
+  require(get_factory(kTipClsid, IID_PPV_ARGS(&factory)), "Get Rust TIP class factory");
+  check(can_unload() == S_FALSE, "Holding the Rust TIP factory must block unload");
+  verify_document(factory.Get(), inline_preedit);
+  factory.Reset();
+
+  const auto deadline = GetTickCount64() + 2000;
+  auto status = can_unload();
+  while (status == S_FALSE && GetTickCount64() < deadline) {
+    Sleep(10);
+    pump_messages();
+    status = can_unload();
+  }
+  check(status == S_OK, "The deactivated Rust TIP must become unloadable");
+  check(FreeLibrary(module) != FALSE, "Unload the test's Rust TIP DLL");
+  std::cout << "com_unload_lifecycle=verified\n";
+}
+}
+
+int wmain(int argc, wchar_t** argv) {
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+  if (argc != 4 && argc != 5) {
+    std::cerr << "Usage: weasel_rust_native_ime_host <absolute TIP DLL path> <owned server PID> <inline|external> [single-CPU affinity mask]\n";
+    return 2;
+  }
+  if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+  int result = 1;
+  try {
+    const std::wstring_view preedit = argv[3];
+    check(preedit == L"inline" || preedit == L"external", "Expected preedit must be inline or external");
+    verify_server(std::stoul(argv[2]));
+    std::latch running(1);
+    std::jthread spinner;
+    if (argc == 5) {
+      const auto mask = static_cast<DWORD_PTR>(std::stoull(argv[4]));
+      if (!SetProcessAffinityMask(GetCurrentProcess(), mask)) {
+        throw std::system_error(GetLastError(), std::system_category(), "Pin the TSF test host");
+      }
+      spinner = std::jthread([&running](std::stop_token stop) {
+        running.count_down();
+        while (!stop.stop_requested()) YieldProcessor();
+      });
+      running.wait();
+      std::cout << "contention_affinity_mask=0x" << std::hex << mask << '\n';
+    }
+    verify_ime(argv[1], preedit == L"inline");
+    result = 0;
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+  }
+  CoUninitialize();
+  return result;
+}

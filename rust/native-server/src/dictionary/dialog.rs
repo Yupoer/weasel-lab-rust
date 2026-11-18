@@ -1,0 +1,329 @@
+use super::invalid;
+use crate::layout::{
+    Edge::{End, Half, Start},
+    Layout, Rule,
+};
+use crate::{control, data};
+use std::cell::OnceCell;
+use std::io;
+use std::path::Path;
+use weasel_native_protocol::{ControlAction, ControlResult, DictionaryAction};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    BN_CLICKED, DialogBoxParamW, EndDialog, GWLP_USERDATA, GetDlgItem, GetWindowLongPtrW, IDCANCEL,
+    LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LBN_SELCHANGE,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SendDlgItemMessageW, SetWindowLongPtrW,
+    WM_CLOSE, WM_COMMAND, WM_GETMINMAXINFO, WM_INITDIALOG, WM_SIZE,
+};
+use windows_sys::w;
+
+const DICTIONARY_DIALOG: usize = 132;
+const DICTIONARY_LIST: i32 = 1007;
+const BACKUP: i32 = 1008;
+const RESTORE: i32 = 1009;
+const EXPORT: i32 = 1010;
+const IMPORT: i32 = 1011;
+const SNAPSHOT_NOTE: i32 = 4101;
+const TSV_NOTE: i32 = 4102;
+
+const RESIZE: &[Rule] = &[
+    Rule::new(DICTIONARY_LIST, [Start, Half], [Start, End]),
+    Rule::new(SNAPSHOT_NOTE, [Half, End], [Start, Half]),
+    Rule::new(BACKUP, [Half, Half], [Half, Half]),
+    Rule::new(RESTORE, [End, End], [Half, Half]),
+    Rule::new(TSV_NOTE, [Half, End], [Half, End]),
+    Rule::new(EXPORT, [Half, Half], [End, End]),
+    Rule::new(IMPORT, [End, End], [End, End]),
+];
+
+pub(crate) fn show(config: &data::Config) -> io::Result<()> {
+    let state = DialogState {
+        config,
+        names: list(config)?,
+        layout: OnceCell::new(),
+    };
+    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if module.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let result = unsafe {
+        DialogBoxParamW(
+            module,
+            DICTIONARY_DIALOG as *const u16,
+            std::ptr::null_mut(),
+            Some(dialog_proc),
+            &state as *const DialogState<'_> as LPARAM,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+struct DialogState<'a> {
+    config: &'a data::Config,
+    names: Vec<String>,
+    layout: OnceCell<Layout>,
+}
+
+unsafe extern "system" fn dialog_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> isize {
+    match message {
+        WM_INITDIALOG => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam) };
+            let state = unsafe { &*(lparam as *const DialogState<'_>) };
+            let ready = Layout::capture(hwnd, RESIZE).and_then(|layout| {
+                state.layout.get_or_init(|| layout);
+                populate(hwnd, &state.names)
+            });
+            if let Err(error) = ready {
+                alert(hwnd, &error.to_string(), MB_ICONERROR);
+                unsafe { EndDialog(hwnd, IDCANCEL as isize) };
+            }
+        }
+        WM_GETMINMAXINFO | WM_SIZE => {
+            let state = unsafe {
+                (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DialogState<'_>).as_ref()
+            };
+            return state
+                .and_then(|state| state.layout.get())
+                .is_some_and(|layout| unsafe { layout.handle(hwnd, message, lparam) })
+                as isize;
+        }
+        WM_CLOSE => {
+            unsafe { EndDialog(hwnd, IDCANCEL as isize) };
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xffff) as i32;
+            let event = (wparam >> 16) as u32;
+            match (id, event) {
+                (IDCANCEL, _) => {
+                    unsafe { EndDialog(hwnd, IDCANCEL as isize) };
+                }
+                (DICTIONARY_LIST, LBN_SELCHANGE) => update_buttons(hwnd),
+                (BACKUP | RESTORE | EXPORT | IMPORT, BN_CLICKED) => {
+                    let state = unsafe {
+                        &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DialogState<'_>)
+                    };
+                    if let Err(error) = handle_action(hwnd, state.config, id) {
+                        alert(hwnd, &error.to_string(), MB_ICONERROR);
+                    }
+                }
+                _ => return 0,
+            }
+        }
+        _ => return 0,
+    }
+    1
+}
+
+fn list(config: &data::Config) -> io::Result<Vec<String>> {
+    match control::call(config, ControlAction::Dictionary(DictionaryAction::List))? {
+        ControlResult::DictionaryNames(names) => Ok(names),
+        _ => Err(io::Error::other("未收到用戶詞典列表")),
+    }
+}
+
+fn populate(hwnd: HWND, names: &[String]) -> io::Result<()> {
+    unsafe { SendDlgItemMessageW(hwnd, DICTIONARY_LIST, LB_RESETCONTENT, 0, 0) };
+    for name in names {
+        let text = wide(name);
+        if unsafe {
+            SendDlgItemMessageW(
+                hwnd,
+                DICTIONARY_LIST,
+                LB_ADDSTRING,
+                0,
+                text.as_ptr() as LPARAM,
+            )
+        } < 0
+        {
+            return Err(io::Error::other("無法顯示用戶詞典列表"));
+        }
+    }
+    update_buttons(hwnd);
+    Ok(())
+}
+
+fn update_buttons(hwnd: HWND) {
+    let selected = unsafe { SendDlgItemMessageW(hwnd, DICTIONARY_LIST, LB_GETCURSEL, 0, 0) } >= 0;
+    for id in [BACKUP, EXPORT, IMPORT] {
+        unsafe { EnableWindow(GetDlgItem(hwnd, id), i32::from(selected)) };
+    }
+}
+
+fn selection(hwnd: HWND) -> io::Result<String> {
+    let missing = || invalid("請先在左側選擇用戶詞典");
+    let index = unsafe { SendDlgItemMessageW(hwnd, DICTIONARY_LIST, LB_GETCURSEL, 0, 0) };
+    let index = usize::try_from(index).map_err(|_| missing())?;
+    let size = unsafe { SendDlgItemMessageW(hwnd, DICTIONARY_LIST, LB_GETTEXTLEN, index, 0) };
+    let size = usize::try_from(size).map_err(|_| missing())?;
+    let mut label = vec![0; size + 1];
+    let copied = unsafe {
+        SendDlgItemMessageW(
+            hwnd,
+            DICTIONARY_LIST,
+            LB_GETTEXT,
+            index,
+            label.as_mut_ptr() as LPARAM,
+        )
+    };
+    let copied = usize::try_from(copied).map_err(|_| missing())?;
+    String::from_utf16(&label[..copied]).map_err(io::Error::other)
+}
+
+fn handle_action(hwnd: HWND, config: &data::Config, id: i32) -> io::Result<()> {
+    let call = |action| control::call(config, ControlAction::Dictionary(action));
+    match id {
+        BACKUP => {
+            let dictionary = selection(hwnd)?;
+            let ControlResult::File(path) = call(DictionaryAction::Backup { dictionary })? else {
+                return Err(io::Error::other("未收到已輸出的快照路徑"));
+            };
+            reveal(Path::new(&path))?;
+        }
+        RESTORE => {
+            let Some(path) = choose_file(hwnd, id, "")? else {
+                return Ok(());
+            };
+            if !matches!(
+                call(DictionaryAction::Restore { path })?,
+                ControlResult::Done
+            ) {
+                return Err(io::Error::other("未確認快照合入結果"));
+            }
+            alert(hwnd, "已合入詞典快照。", MB_ICONINFORMATION);
+            populate(hwnd, &list(config)?)?;
+        }
+        EXPORT | IMPORT => {
+            let dictionary = selection(hwnd)?;
+            let suggested = format!("{dictionary}_export.txt");
+            let Some(path) = choose_file(hwnd, id, &suggested)? else {
+                return Ok(());
+            };
+            if id == EXPORT {
+                let ControlResult::Entries(count) = call(DictionaryAction::Export {
+                    dictionary,
+                    path: path.clone(),
+                })?
+                else {
+                    return Err(io::Error::other("未收到導出的詞條數量"));
+                };
+                alert(
+                    hwnd,
+                    &format!("已導出 {count} 筆詞條。"),
+                    MB_ICONINFORMATION,
+                );
+                reveal(Path::new(&path))?;
+            } else {
+                let ControlResult::Entries(count) =
+                    call(DictionaryAction::Import { dictionary, path })?
+                else {
+                    return Err(io::Error::other("未收到導入的詞條數量"));
+                };
+                alert(
+                    hwnd,
+                    &format!("已導入 {count} 筆詞條。"),
+                    MB_ICONINFORMATION,
+                );
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn choose_file(hwnd: HWND, id: i32, suggested: &str) -> io::Result<Option<String>> {
+    let (title, filter, extension) = match id {
+        EXPORT => (
+            w!("導出文本碼表"),
+            w!("文本碼表 (*.txt;*.tsv)\0*.txt;*.tsv\0"),
+            w!("txt"),
+        ),
+        IMPORT => (
+            w!("導入文本碼表"),
+            w!("文本碼表 (*.txt;*.tsv)\0*.txt;*.tsv\0"),
+            w!("txt"),
+        ),
+        RESTORE => (
+            w!("合入詞典快照"),
+            w!("Rime 用戶詞典快照 (*.userdb.txt)\0*.userdb.txt\0"),
+            std::ptr::null(),
+        ),
+        _ => unreachable!(),
+    };
+    let mut path = vec![0u16; 32_768];
+    let filename = wide(suggested);
+    path[..filename.len()].copy_from_slice(&filename);
+    let mut info = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        lpstrFilter: filter,
+        nFilterIndex: 1,
+        lpstrTitle: title,
+        lpstrDefExt: extension,
+        Flags: OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_HIDEREADONLY
+            | OFN_PATHMUSTEXIST
+            | if id == EXPORT {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            },
+        ..Default::default()
+    };
+    let selected = unsafe {
+        if id == EXPORT {
+            GetSaveFileNameW(&mut info)
+        } else {
+            GetOpenFileNameW(&mut info)
+        }
+    };
+    if selected == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        return match error {
+            0 => Ok(None),
+            _ => Err(io::Error::other(format!(
+                "無法開啟檔案對話框（{error:#x}）"
+            ))),
+        };
+    }
+    let length = path
+        .iter()
+        .position(|&ch| ch == 0)
+        .expect("Windows returns a terminated path");
+    String::from_utf16(&path[..length])
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+fn alert(hwnd: HWND, message: &str, icon: u32) {
+    let text = wide(message);
+    unsafe { MessageBoxW(hwnd, text.as_ptr(), w!("小狼毫 Rust"), MB_OK | icon) };
+}
+
+fn reveal(file: &Path) -> io::Result<()> {
+    control::open(
+        file.parent()
+            .ok_or_else(|| invalid("找不到詞典檔案所在的資料夾"))?
+            .as_os_str(),
+    )
+}

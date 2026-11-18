@@ -1,0 +1,603 @@
+use crate::ModuleRef;
+use crate::candidates::{Panel, Presentation};
+use crate::edit;
+use crate::key::KeyMessage;
+use crate::mode::ModeIndicator;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use weasel_native_client::{Client, RequestError};
+use weasel_native_protocol::{Frame, Request};
+use windows::Win32::Foundation::{E_ABORT, E_FAIL, LPARAM, WPARAM};
+use windows::Win32::UI::TextServices::*;
+use windows::core::{BOOL, Error, GUID, IUnknownImpl, Interface, Ref, Result, implement};
+
+#[implement(
+    Agile = false,
+    ITfTextInputProcessorEx,
+    ITfKeyEventSink,
+    ITfThreadMgrEventSink,
+    ITfThreadFocusSink,
+    ITfTextEditSink,
+    ITfTextLayoutSink
+)]
+pub(crate) struct Tip {
+    shared: Rc<Shared>,
+    _module: ModuleRef,
+}
+
+pub(crate) struct Shared {
+    state: RefCell<State>,
+    pub(crate) pending_writes: Cell<usize>,
+}
+
+#[derive(Default)]
+struct State {
+    activation: Option<Activation>,
+    target: Option<Rc<Target>>,
+}
+
+struct Activation {
+    manager: ITfThreadMgr,
+    keyboard: ITfKeystrokeMgr,
+    source: ITfSource,
+    document_cookie: Option<u32>,
+    thread_cookie: Option<u32>,
+    keyboard_advised: bool,
+    foreground: bool,
+    flags: u32,
+    id: u32,
+    client: Client,
+    indicator: Option<Rc<ModeIndicator>>,
+}
+
+pub(crate) struct Target {
+    pub(crate) context: ITfContext,
+    pub(crate) document: ITfDocumentMgr,
+    pub(crate) composition: RefCell<Option<ITfComposition>>,
+    pub(crate) presentation: RefCell<Option<Rc<Presentation>>>,
+    pub(crate) retired: Cell<bool>,
+    pub(crate) revision: Cell<u64>,
+    pub(crate) pending_writes: Cell<usize>,
+    sinks: RefCell<Option<ContextSinks>>,
+    last_test: Cell<Option<(KeyMessage, bool)>>,
+}
+
+struct ContextSinks {
+    source: ITfSource,
+    edit: Option<u32>,
+    layout: Option<u32>,
+}
+
+impl Drop for ContextSinks {
+    fn drop(&mut self) {
+        for cookie in [self.edit, self.layout].into_iter().flatten() {
+            let _ = unsafe { self.source.UnadviseSink(cookie) };
+        }
+    }
+}
+
+impl Tip {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Rc::new(Shared {
+                state: RefCell::default(),
+                pending_writes: Cell::new(0),
+            }),
+            _module: ModuleRef::new(),
+        }
+    }
+}
+
+impl Tip_Impl {
+    fn activate(&self, manager: &ITfThreadMgr, id: u32, flags: u32) -> Result<()> {
+        ITfTextInputProcessor_Impl::Deactivate(self)?;
+        // A server outside this session must not see input on a secure desktop.
+        if flags & TF_TMAE_SECUREMODE != 0 {
+            return Err(E_FAIL.into());
+        }
+        let source = manager.cast::<ITfSource>()?;
+        let keyboard = manager.cast::<ITfKeystrokeMgr>()?;
+        let client = Client::new().map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+        self.shared.state.borrow_mut().activation = Some(Activation {
+            manager: manager.clone(),
+            source: source.clone(),
+            keyboard: keyboard.clone(),
+            document_cookie: None,
+            thread_cookie: None,
+            keyboard_advised: false,
+            foreground: true,
+            flags,
+            id,
+            client,
+            indicator: None,
+        });
+        let advise = (|| {
+            let document_sink = self.to_interface::<ITfThreadMgrEventSink>();
+            let thread_sink = self.to_interface::<ITfThreadFocusSink>();
+            let key_sink = self.to_interface::<ITfKeyEventSink>();
+            let cookie = unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &document_sink)? };
+            if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
+                activation.document_cookie = Some(cookie);
+            }
+            let cookie = unsafe { source.AdviseSink(&ITfThreadFocusSink::IID, &thread_sink)? };
+            if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
+                activation.thread_cookie = Some(cookie);
+            }
+            unsafe { keyboard.AdviseKeyEventSink(id, &key_sink, true)? };
+            if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
+                activation.keyboard_advised = true;
+            }
+            Ok(())
+        })();
+        if advise.is_err() {
+            let _ = ITfTextInputProcessor_Impl::Deactivate(self);
+            return advise;
+        }
+        let indicator = ModeIndicator::attach(manager).ok().map(Rc::new);
+        if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
+            activation.indicator = indicator;
+        }
+        self.refresh_focus(None);
+        Ok(())
+    }
+
+    fn foreground(&self, foreground: bool) {
+        if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
+            activation.foreground = foreground;
+        }
+        if foreground {
+            self.refresh_focus(None);
+        } else {
+            self.shared.end_target();
+        }
+    }
+
+    fn refresh_focus(&self, popped_context: Option<&ITfContext>) {
+        let manager = self
+            .shared
+            .state
+            .borrow()
+            .activation
+            .as_ref()
+            .map(|a| a.manager.clone());
+        let document = manager.and_then(|manager| unsafe { manager.GetFocus().ok() });
+        self.bind_document(document.as_ref(), popped_context);
+    }
+
+    fn bind_document(
+        &self,
+        document: Option<&ITfDocumentMgr>,
+        popped_context: Option<&ITfContext>,
+    ) {
+        let foreground = self
+            .shared
+            .state
+            .borrow()
+            .activation
+            .as_ref()
+            .is_some_and(|a| a.foreground);
+        let Some((document, context)) = document.filter(|_| foreground).and_then(|document| {
+            let top = unsafe { document.GetTop() }.ok()?;
+            (popped_context != Some(&top)).then_some((document, top))
+        }) else {
+            self.shared.end_target();
+            return;
+        };
+        if self
+            .shared
+            .state
+            .borrow()
+            .target
+            .as_ref()
+            .is_some_and(|target| target.context == context)
+        {
+            return;
+        }
+        self.shared.end_target();
+        let target = Rc::new(Target {
+            context,
+            document: document.clone(),
+            composition: RefCell::default(),
+            presentation: RefCell::default(),
+            retired: Cell::new(false),
+            revision: Cell::new(0),
+            pending_writes: Cell::new(0),
+            sinks: RefCell::default(),
+            last_test: Cell::new(None),
+        });
+        self.shared.state.borrow_mut().target = Some(target.clone());
+        if let Ok(source) = target.context.cast::<ITfSource>() {
+            let edit_sink = self.to_interface::<ITfTextEditSink>();
+            let layout_sink = self.to_interface::<ITfTextLayoutSink>();
+            let edit = unsafe { source.AdviseSink(&ITfTextEditSink::IID, &edit_sink) }.ok();
+            let layout = unsafe { source.AdviseSink(&ITfTextLayoutSink::IID, &layout_sink) }.ok();
+            *target.sinks.borrow_mut() = Some(ContextSinks {
+                source,
+                edit,
+                layout,
+            });
+        }
+        if editable(&target.context)
+            && let Some(activation) = &mut self.shared.state.borrow_mut().activation
+        {
+            activation.client.warm();
+        }
+    }
+
+    fn key(&self, context: Ref<ITfContext>, message: KeyMessage, test: bool) -> BOOL {
+        let Some(context) = context.as_ref() else {
+            return false.into();
+        };
+        let target = self.shared.target(context).or_else(|| {
+            // A host may notify its context pop before the new top is visible.
+            self.refresh_focus(None);
+            self.shared.target(context)
+        });
+        let Some(target) = target else {
+            return false.into();
+        };
+        if let Some((previous, eaten)) = target.last_test.get()
+            && previous == message
+        {
+            if !test {
+                target.last_test.set(None);
+            }
+            return eaten.into();
+        }
+        target.last_test.set(None);
+
+        let eaten = if !editable(context) {
+            self.shared.abort(&target);
+            false
+        } else {
+            match message.request() {
+                Some(Request::Disarm) => {
+                    if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
+                        activation.client.disarm();
+                    }
+                    false
+                }
+                Some(request) => self.shared.request(&target, request),
+                None => false,
+            }
+        };
+        if test && !target.retired.get() {
+            target.last_test.set(Some((message, eaten)));
+        }
+        eaten.into()
+    }
+}
+
+impl Shared {
+    fn target(&self, context: &ITfContext) -> Option<Rc<Target>> {
+        self.state
+            .borrow()
+            .target
+            .clone()
+            .filter(|target| &target.context == context)
+    }
+
+    fn end_target(self: &Rc<Self>) {
+        let target = self.state.borrow_mut().target.take();
+        let Some(target) = target else { return };
+        target.retired.set(true);
+        self.abort(&target);
+        let sinks = target.sinks.borrow_mut().take();
+        drop(sinks);
+    }
+
+    pub(crate) fn abort(self: &Rc<Self>, target: &Rc<Target>) {
+        target.revision.set(target.revision.get().wrapping_add(1));
+        target.last_test.set(None);
+        self.hide(target);
+        let id = {
+            let mut state = self.state.borrow_mut();
+            let clear = state
+                .target
+                .as_ref()
+                .is_none_or(|current| Rc::ptr_eq(target, current));
+            let Some(activation) = &mut state.activation else {
+                return;
+            };
+            if clear {
+                activation.client.clear();
+            }
+            activation.id
+        };
+        if target.composition.borrow().is_some() || target.pending_writes.get() != 0 {
+            let _ = edit::cancel(self, target, id);
+        }
+    }
+
+    pub(crate) fn composition_lost(&self, target: &Target) {
+        target.revision.set(target.revision.get().wrapping_add(1));
+        target.last_test.set(None);
+        self.hide(target);
+        if !target.retired.get()
+            && let Some(activation) = &mut self.state.borrow_mut().activation
+        {
+            activation.client.clear();
+        }
+    }
+
+    pub(crate) fn choose(self: &Rc<Self>, target: &Rc<Target>, index: usize) {
+        if !target.retired.get() && editable(&target.context) {
+            self.request(target, Request::Select { index });
+        }
+    }
+
+    fn request(self: &Rc<Self>, target: &Rc<Target>, request: Request) -> bool {
+        let (result, id, indicator) = {
+            let mut state = self.state.borrow_mut();
+            if target.retired.get()
+                || state
+                    .target
+                    .as_ref()
+                    .is_none_or(|current| !Rc::ptr_eq(target, current))
+            {
+                return false;
+            }
+            let Some(activation) = &mut state.activation else {
+                return false;
+            };
+            (
+                activation.client.request(request),
+                activation.id,
+                activation.indicator.clone(),
+            )
+        };
+        match result {
+            Ok(frame) => {
+                if let Some(indicator) = indicator {
+                    indicator.update(Some(frame.ascii_mode));
+                }
+                self.apply(target, id, frame)
+            }
+            Err(RequestError::Unsent) => false,
+            Err(RequestError::Indeterminate | RequestError::Rejected(_)) => {
+                if let Some(activation) = &mut self.state.borrow_mut().activation {
+                    activation.client.reset();
+                }
+                if let Some(indicator) = indicator {
+                    indicator.update(None);
+                }
+                self.abort(target);
+                true
+            }
+        }
+    }
+
+    fn apply(self: &Rc<Self>, target: &Rc<Target>, id: u32, frame: Frame) -> bool {
+        let handled = frame.handled;
+        if (frame.commit.is_some()
+            || frame.composition.is_some()
+            || frame.menu.is_some()
+            || target.pending_writes.get() != 0
+            || target.composition.borrow().is_some()
+            || target.presentation.borrow().is_some())
+            && edit::apply(self, target, id, frame).is_err()
+        {
+            self.abort(target);
+        }
+        handled
+    }
+
+    pub(crate) fn show(
+        self: &Rc<Self>,
+        target: &Rc<Target>,
+        panel: Panel,
+        anchor: Option<windows::Win32::Foundation::RECT>,
+    ) {
+        if target.retired.get() {
+            return;
+        }
+        let existing = target.presentation.borrow().clone();
+        if let Some(existing) = existing {
+            existing.update(panel, anchor);
+            return;
+        }
+        let manager = self
+            .state
+            .borrow()
+            .activation
+            .as_ref()
+            .map(|a| (a.manager.clone(), a.flags));
+        let Some((manager, flags)) = manager else {
+            return;
+        };
+        let revision = target.revision.get();
+        let presentation = Rc::new(Presentation::new(
+            self, target, &manager, flags, panel, anchor,
+        ));
+        if !target.retired.get() && target.revision.get() == revision {
+            *target.presentation.borrow_mut() = Some(presentation.clone());
+            presentation.publish();
+        }
+    }
+
+    pub(crate) fn hide(&self, target: &Target) {
+        let presentation = target.presentation.borrow_mut().take();
+        if let Some(presentation) = presentation {
+            presentation.close();
+        }
+    }
+}
+
+fn editable(context: &ITfContext) -> bool {
+    if !unsafe { context.GetStatus() }
+        .is_ok_and(|status| status.dwDynamicFlags & (TF_SD_READONLY | TF_SD_LOADING) == 0)
+    {
+        return false;
+    }
+    let Ok(compartments) = context.cast::<ITfCompartmentMgr>() else {
+        return true;
+    };
+    ![
+        GUID_COMPARTMENT_KEYBOARD_DISABLED,
+        GUID_COMPARTMENT_EMPTYCONTEXT,
+    ]
+    .into_iter()
+    .any(|guid| {
+        unsafe {
+            compartments
+                .GetCompartment(&guid)
+                .and_then(|compartment| compartment.GetValue())
+        }
+        .ok()
+        .and_then(|value| i32::try_from(&value).ok())
+        .is_some_and(|disabled| disabled != 0)
+    })
+}
+
+impl ITfTextInputProcessor_Impl for Tip_Impl {
+    fn Activate(&self, manager: Ref<ITfThreadMgr>, id: u32) -> Result<()> {
+        self.activate(manager.ok()?, id, 0)
+    }
+
+    fn Deactivate(&self) -> Result<()> {
+        self.shared.end_target();
+        let activation = self.shared.state.borrow_mut().activation.take();
+        if let Some(activation) = activation {
+            if activation.keyboard_advised {
+                let _ = unsafe { activation.keyboard.UnadviseKeyEventSink(activation.id) };
+            }
+            for cookie in [activation.thread_cookie, activation.document_cookie]
+                .into_iter()
+                .flatten()
+            {
+                let _ = unsafe { activation.source.UnadviseSink(cookie) };
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ITfTextInputProcessorEx_Impl for Tip_Impl {
+    fn ActivateEx(&self, manager: Ref<ITfThreadMgr>, id: u32, flags: u32) -> Result<()> {
+        self.activate(manager.ok()?, id, flags)
+    }
+}
+
+impl ITfKeyEventSink_Impl for Tip_Impl {
+    fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
+        self.foreground(foreground.as_bool());
+        Ok(())
+    }
+
+    fn OnTestKeyDown(&self, context: Ref<ITfContext>, key: WPARAM, data: LPARAM) -> Result<BOOL> {
+        Ok(self.key(context, KeyMessage::new(key, data, false), true))
+    }
+
+    fn OnTestKeyUp(&self, context: Ref<ITfContext>, key: WPARAM, data: LPARAM) -> Result<BOOL> {
+        Ok(self.key(context, KeyMessage::new(key, data, true), true))
+    }
+
+    fn OnKeyDown(&self, context: Ref<ITfContext>, key: WPARAM, data: LPARAM) -> Result<BOOL> {
+        Ok(self.key(context, KeyMessage::new(key, data, false), false))
+    }
+
+    fn OnKeyUp(&self, context: Ref<ITfContext>, key: WPARAM, data: LPARAM) -> Result<BOOL> {
+        Ok(self.key(context, KeyMessage::new(key, data, true), false))
+    }
+
+    fn OnPreservedKey(&self, _: Ref<ITfContext>, _: *const GUID) -> Result<BOOL> {
+        Ok(false.into())
+    }
+}
+
+impl ITfThreadFocusSink_Impl for Tip_Impl {
+    fn OnSetThreadFocus(&self) -> Result<()> {
+        self.foreground(true);
+        Ok(())
+    }
+
+    fn OnKillThreadFocus(&self) -> Result<()> {
+        self.foreground(false);
+        Ok(())
+    }
+}
+
+impl ITfThreadMgrEventSink_Impl for Tip_Impl {
+    fn OnInitDocumentMgr(&self, _: Ref<ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnUninitDocumentMgr(&self, document: Ref<ITfDocumentMgr>) -> Result<()> {
+        let current = self.shared.state.borrow().target.clone();
+        if current.is_some_and(|target| Some(&target.document) == document.as_ref()) {
+            self.shared.end_target();
+        }
+        Ok(())
+    }
+
+    fn OnSetFocus(&self, document: Ref<ITfDocumentMgr>, _: Ref<ITfDocumentMgr>) -> Result<()> {
+        self.bind_document(document.as_ref(), None);
+        Ok(())
+    }
+
+    fn OnPushContext(&self, _: Ref<ITfContext>) -> Result<()> {
+        self.refresh_focus(None);
+        Ok(())
+    }
+
+    fn OnPopContext(&self, context: Ref<ITfContext>) -> Result<()> {
+        self.refresh_focus(context.as_ref());
+        Ok(())
+    }
+}
+
+impl ITfTextEditSink_Impl for Tip_Impl {
+    fn OnEndEdit(
+        &self,
+        context: Ref<ITfContext>,
+        cookie: u32,
+        record: Ref<ITfEditRecord>,
+    ) -> Result<()> {
+        let Some(target) = context
+            .as_ref()
+            .and_then(|context| self.shared.target(context))
+        else {
+            return Ok(());
+        };
+        if unsafe { record.ok()?.GetSelectionStatus()? }.as_bool()
+            && edit::selection_left_composition(&target, cookie)?
+        {
+            self.shared.abort(&target);
+        }
+        Ok(())
+    }
+}
+
+impl ITfTextLayoutSink_Impl for Tip_Impl {
+    fn OnLayoutChange(
+        &self,
+        context: Ref<ITfContext>,
+        code: TfLayoutCode,
+        _: Ref<ITfContextView>,
+    ) -> Result<()> {
+        let Some(target) = context
+            .as_ref()
+            .and_then(|context| self.shared.target(context))
+        else {
+            return Ok(());
+        };
+        let presentation = target.presentation.borrow().clone();
+        let Some(presentation) = presentation else {
+            return Ok(());
+        };
+        if code == TF_LC_DESTROY {
+            presentation.anchor(None);
+        } else {
+            let id = self
+                .shared
+                .state
+                .borrow()
+                .activation
+                .as_ref()
+                .map(|a| a.id)
+                .ok_or(E_ABORT)?;
+            edit::reposition(&target, id)?;
+        }
+        Ok(())
+    }
+}

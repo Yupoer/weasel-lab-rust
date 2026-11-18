@@ -37,6 +37,8 @@ enum WEASEL_IPC_COMMAND {
 };
 
 namespace weasel {
+inline constexpr DWORD kBackgroundSessionStart = 1;
+
 struct PipeMessage {
   WEASEL_IPC_COMMAND Msg;
   DWORD wParam;
@@ -60,7 +62,7 @@ struct RequestHandler {
   virtual void Initialize() {}
   virtual void Finalize() {}
   virtual DWORD FindSession(DWORD session_id) { return 0; }
-  virtual DWORD AddSession(LPWSTR buffer, EatLine eat = 0) { return 0; }
+  virtual DWORD AddSession(LPWSTR buffer, EatLine eat = 0, bool background = false) { return 0; }
   virtual DWORD RemoveSession(DWORD session_id) { return 0; }
   virtual BOOL ProcessKeyEvent(KeyEvent keyEvent,
                                DWORD session_id,

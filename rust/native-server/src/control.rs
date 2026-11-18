@@ -1,0 +1,201 @@
+use crate::data::{Config, INSTALLED_ROOT};
+use crate::pipe::Pipe;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io;
+use std::os::windows::{
+    ffi::OsStrExt,
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    process::CommandExt,
+};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+use weasel_native_protocol::{
+    ControlAction, ControlResult, MAX_MESSAGE, Reply, Request, decode_reply, encode, pipe_name,
+};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_ICONINFORMATION, MessageBoxW, SW_SHOWNORMAL,
+};
+
+pub(crate) const RESTART_AND_SERVE: &str = "--restart-and-serve";
+
+pub(crate) fn call(config: &Config, action: ControlAction) -> io::Result<ControlResult> {
+    let user_directory = config
+        .user
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid data directory"))?
+        .to_owned();
+    let request = encode(&Request::Control {
+        user_directory,
+        action,
+    })?;
+    let pipe = Pipe::open_control(&pipe_name()?)?;
+    pipe.write(&request)?;
+    let mut answer = vec![0; MAX_MESSAGE];
+    let bytes = pipe.read(&mut answer)?;
+    match decode_reply(&answer[..bytes])? {
+        Reply::Control(result) => Ok(result),
+        Reply::Error(message) => Err(io::Error::other(message)),
+        Reply::Input(_) => Err(unexpected_response()),
+    }
+}
+
+pub(crate) fn redeploy(config: &Config, action: ControlAction, notify: bool) -> io::Result<()> {
+    if !matches!(call(config, action)?, ControlResult::Done) {
+        return Err(unexpected_response());
+    }
+    if notify {
+        info("小狼毫 Rust 已重新部署。");
+    }
+    Ok(())
+}
+
+pub(crate) fn sync(config: &Config) -> io::Result<()> {
+    if !matches!(call(config, ControlAction::Sync)?, ControlResult::Done) {
+        return Err(unexpected_response());
+    }
+    Ok(())
+}
+
+pub(crate) fn stop(config: &Config) -> io::Result<()> {
+    let pid = match call(config, ControlAction::Stop) {
+        Ok(ControlResult::Stopping { pid }) => pid,
+        Ok(_) => return Err(unexpected_response()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(()) // The server exited between replying and opening its process handle.
+        } else {
+            Err(error)
+        };
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), 10000) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the Rust server is still stopping",
+        )),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+pub(crate) fn restart(config: &Config, log_dir: &Path) -> io::Result<()> {
+    stop(config)?;
+    fs::create_dir_all(log_dir)?;
+    let program = std::env::current_exe()?;
+    let root = config.user.parent().expect("validated Rust runtime root");
+    let mut child = Command::new(program)
+        .arg("--rime-dll")
+        .arg(&config.dll)
+        .arg("--data-root")
+        .arg(root)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(File::create(log_dir.join("server.stdout"))?)
+        .stderr(File::create(log_dir.join("server.stderr"))?)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "the Rust server exited with {status}; see {}",
+                log_dir.display()
+            )));
+        }
+        match call(config, ControlAction::Ready) {
+            Ok(ControlResult::Ready { pid }) if pid == child.id() => return Ok(()),
+            Ok(_) => return Err(unexpected_response()),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) =>
+            {
+                ()
+            }
+            Err(error) => return Err(error),
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the Rust server has not started",
+            ));
+        }
+        // Only the pipe's creation is polled. Once connected, Ready waits for the engine.
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+pub(crate) fn open(target: &OsStr) -> io::Result<()> {
+    let target = wide(target);
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            null(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(io::Error::other(format!(
+            "Windows could not open this location ({})",
+            result as isize
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn logs(config: &Config, installed: bool) -> std::path::PathBuf {
+    if installed {
+        installed_logs()
+    } else {
+        config
+            .user
+            .parent()
+            .expect("validated Rust runtime root")
+            .join("logs")
+    }
+}
+
+pub(crate) fn installed_logs() -> std::path::PathBuf {
+    Path::new(INSTALLED_ROOT).with_file_name("logs")
+}
+
+pub(crate) fn info(text: &str) {
+    message(text, MB_ICONINFORMATION);
+}
+
+fn unexpected_response() -> io::Error {
+    io::Error::other("unexpected response from the Rust server")
+}
+
+pub(crate) fn show_error(error: &io::Error) {
+    message(
+        &format!("小狼毫 Rust 無法完成設定操作。\n\n{error}"),
+        MB_ICONERROR,
+    );
+}
+
+fn message(text: &str, kind: u32) {
+    let title = wide(OsStr::new("小狼毫 Rust"));
+    let text = wide(OsStr::new(text));
+    unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), kind) };
+}
+
+fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain([0]).collect()
+}

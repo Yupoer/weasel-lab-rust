@@ -1,0 +1,15 @@
+[workspace]
+members = ["rust/tsf-transport", "rust/native-protocol"]
+exclude = [
+    "rust/rime-engine",
+    "rust/profile-probe",
+    "rust/native-client",
+    "rust/native-tip",
+    "rust/native-server",
+    "rust/native-ui",
+    "rust/native-register",
+]
+resolver = "3"
+
+[profile.release]
+panic = "abort"
