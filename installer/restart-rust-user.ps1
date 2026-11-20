@@ -5,7 +5,7 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($session -eq 0 -or $identity.Name -match 'CodexSandbox|\\SYSTEM$') { throw 'Use the signed-in account.' }
 $programRoot = Join-Path ${env:ProgramW6432} 'WeaselRustLab'
-$userDir = 'D:\WeaselRustLabData\runtime\user'
+$userDir = Join-Path $env:LOCALAPPDATA 'WeaselRustLab\runtime\user'
 
 if ($Action -eq 'Pause') {
   Add-Type -TypeDefinition @'

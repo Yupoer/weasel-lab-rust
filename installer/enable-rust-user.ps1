@@ -6,7 +6,7 @@ $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($session -eq 0 -or $identity.Name -match 'CodexSandbox|\\SYSTEM$') { throw 'Use the signed-in account.' }
 $programRoot = Join-Path ${env:ProgramW6432} 'WeaselRustLab'
 $starter = Join-Path $programRoot 'start-rust-server.ps1'
-$dataRoot = 'D:\WeaselRustLabData'
+$dataRoot = Join-Path $env:LOCALAPPDATA 'WeaselRustLab'
 $beforePath = Join-Path $dataRoot 'user-input-before.json'
 $psExe = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $runValue = '"' + $psExe + '" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $starter + '"'
@@ -51,7 +51,7 @@ switch ($Action) {
     if (!('zh-Hant-TW' -in @($before.Languages.Tag)) -or (Has-Tip $before)) {
       throw 'Expected existing Traditional Chinese (Taiwan) and no Rust TIP.'
     }
-    $before | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $beforePath -Encoding UTF8
+    New-Item -ItemType Directory -Path $dataRoot -Force | Out-Null; $before | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $beforePath -Encoding UTF8
     & $starter
     if (![WeaselRustLab.Input]::InstallLayoutOrTip($apiTip, 0)) { throw 'Windows did not add the Rust keyboard.' }
     $after = Read-InputState

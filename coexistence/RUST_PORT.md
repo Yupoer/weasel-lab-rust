@@ -1,5 +1,20 @@
 # Rust port
 
+## Install on any Windows computer
+
+Nothing in the installer is tied to one machine: program files go to `%ProgramW6432%\WeaselRustLab`, per-user data and logs to `%LOCALAPPDATA%\WeaselRustLab`. The 2026-11-15 handoff below describes the original workstation, which used `D:\WeaselRustLabData`; the current scripts and server no longer read that path.
+
+Requirements: Windows 10 1709+ / 11 x64, Visual Studio 2022 Build Tools (C++ and Windows SDK), Rust with the `x86_64-pc-windows-msvc` and `i686-pc-windows-msvc` targets, and a trusted librime 1.17.0 x64 `rime.dll` with the Lua plugin (the one in an installed Weasel Lab is found automatically).
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File coexistence\Build-NativeRust.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File coexistence\New-RustPackage.ps1              # add -RimeDll <path> without Weasel Lab
+# In a normal (non-administrator) PowerShell; one UAC prompt:
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\Install-WeaselRust.ps1 -PackageRoot .audit\native-package
+```
+
+Data is seeded from an installed Weasel Lab (its shared data and learned dictionaries). On a computer without Weasel Lab, pass `-SharedSource <dir with default.yaml and schemas>` and optionally `-UserSource <dir>`. The default keyboard and the existing input methods are not changed; remove the Rust keyboard with `installer\enable-rust-user.ps1 -Action Undo`. The smoke test in `rust/native-server/README.md` passes with CRLF or LF checkouts.
+
 The starting point in this workspace is Weasel Lab `db7724d97f026d267629581ddff9cd3c3b267f08`. The original checkout is separate.
 
 ## Workstation handoff — 2026-11-15

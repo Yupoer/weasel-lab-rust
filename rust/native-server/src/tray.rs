@@ -321,7 +321,7 @@ fn popup(hwnd: HWND, point: POINT) -> io::Result<bool> {
         .current_dir(program.parent().expect("absolute executable path"))
         .creation_flags(CREATE_NO_WINDOW);
     if argument == "--restart" {
-        let logs = crate::control::installed_logs();
+        let logs = crate::control::installed_logs()?;
         fs::create_dir_all(&logs)?;
         // The old service still owns its log streams while its successor starts.
         let append = |file| {

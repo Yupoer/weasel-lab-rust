@@ -122,12 +122,12 @@ impl MenuAction {
             Self::Sync => control::sync(&config),
             Self::UserData => control::open(config.user.as_os_str()),
             Self::Logs => {
-                let logs = control::logs(&config, installed);
+                let logs = control::logs(&config, installed)?;
                 std::fs::create_dir_all(&logs)?;
                 control::open(logs.as_os_str())
             }
             Self::Redeploy => control::redeploy(&config, ControlAction::Redeploy, installed),
-            Self::Restart => control::restart(&config, &control::logs(&config, installed)),
+            Self::Restart => control::restart(&config, &control::logs(&config, installed)?),
             Self::RestartAndServe => {
                 control::stop(&config)?;
                 server::run(config)

@@ -1,4 +1,4 @@
-use crate::data::{Config, INSTALLED_ROOT};
+use crate::data::{Config, installed_root};
 use crate::pipe::Pipe;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -159,20 +159,20 @@ pub(crate) fn open(target: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn logs(config: &Config, installed: bool) -> std::path::PathBuf {
+pub(crate) fn logs(config: &Config, installed: bool) -> io::Result<std::path::PathBuf> {
     if installed {
         installed_logs()
     } else {
-        config
+        Ok(config
             .user
             .parent()
             .expect("validated Rust runtime root")
-            .join("logs")
+            .join("logs"))
     }
 }
 
-pub(crate) fn installed_logs() -> std::path::PathBuf {
-    Path::new(INSTALLED_ROOT).with_file_name("logs")
+pub(crate) fn installed_logs() -> io::Result<std::path::PathBuf> {
+    Ok(installed_root()?.with_file_name("logs"))
 }
 
 pub(crate) fn info(text: &str) {
