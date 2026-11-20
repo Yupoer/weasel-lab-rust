@@ -13,6 +13,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File coexistence\New-RustPackage.
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\Install-WeaselRust.ps1 -PackageRoot .audit\native-package
 ```
 
+### Automatic updates
+
+`installer\enable-auto-update.ps1`, run once in an administrator PowerShell of the signed-in user, keeps the installation on the branch it was run from (or `-Repository`/`-Branch`). It clones into `%LOCALAPPDATA%\WeaselRustLab\auto-update\src`, which only administrators can change because an elevated task runs scripts from it, and registers two tasks. `WeaselRustAutoUpdate` runs one minute after sign-in with highest privileges: it fetches, and when the branch moved it builds, packages and installs with `update-rust-machine.ps1` against the installed files. `WeaselRustRestart` then restarts the server with normal privileges. Results, failures included, arrive as Windows notifications; the log is `auto-update\logs\auto-update.log`. The tray's update entry starts the same task. Anyone who can push to the tracked branch can run code as administrator on this computer. `-Remove` unregisters both tasks.
+
+Server notifications (redeploy, restart, update, tray errors) are Windows notification banners on the tray icon, never message boxes. Scripts can raise the same banner with `weasel-native-server.exe --notify <text>` or `--notify-error <text>`.
+
 Data is seeded from an installed Weasel Lab (its shared data and learned dictionaries). On a computer without Weasel Lab, pass `-SharedSource <dir with default.yaml and schemas>` and optionally `-UserSource <dir>`. The default keyboard and the existing input methods are not changed; remove the Rust keyboard with `installer\enable-rust-user.ps1 -Action Undo`. The smoke test in `rust/native-server/README.md` passes with CRLF or LF checkouts.
 
 The starting point in this workspace is Weasel Lab `db7724d97f026d267629581ddff9cd3c3b267f08`. The original checkout is separate.
