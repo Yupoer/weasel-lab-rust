@@ -374,3 +374,25 @@ impl Drop for LocalAllocation {
         unsafe { LocalFree(self.0) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::installed_image;
+    use std::path::Path;
+
+    #[test]
+    fn an_image_moved_by_an_update_is_its_program_image() {
+        let installed = Path::new(r"C:\Program Files\WeaselRustLab\weasel-native-server.exe");
+        let moved = Path::new(
+            r"C:\Program Files\WeaselRustLab\rollback-20261120-152734\weasel-native-server.exe",
+        );
+        assert_eq!(installed_image(moved), installed);
+        assert_eq!(installed_image(installed), installed);
+        for other in [
+            r"C:\Program Files\WeaselRustLab\rollback-latest\weasel-native-server.exe",
+            r"C:\Program Files\WeaselRustLab\backup-20261120-152734\weasel-native-server.exe",
+        ] {
+            assert_eq!(installed_image(Path::new(other)), Path::new(other));
+        }
+    }
+}
