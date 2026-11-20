@@ -21,6 +21,10 @@ mod staged_settings;
 #[cfg(windows)]
 mod tray;
 
+/// Scheduled task registered by installer\enable-auto-update.ps1.
+#[cfg(windows)]
+const AUTO_UPDATE_TASK: &str = "WeaselRustAutoUpdate";
+
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 enum MenuAction {
@@ -83,7 +87,21 @@ impl MenuAction {
             Self::Help => return control::open(OsStr::new("https://rime.im/docs/")),
             Self::Discuss => return control::open(OsStr::new("https://rime.im/discuss/")),
             Self::CheckUpdate => {
-                control::info("小狼毫 Rust 需要專用的更新安裝包。目前未提供自動更新。");
+                use std::os::windows::process::CommandExt;
+                let schtasks = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_default())
+                    .join(r"System32\schtasks.exe");
+                let started = std::process::Command::new(schtasks)
+                    .args(["/run", "/tn", AUTO_UPDATE_TASK])
+                    .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()?
+                    .success();
+                control::info(if started {
+                    "正在背景檢查更新，完成後會自動安裝並重新啟動。"
+                } else {
+                    "尚未啟用自動更新。請以系統管理員執行 installer\\enable-auto-update.ps1。"
+                });
                 return Ok(());
             }
             _ => (),
@@ -127,9 +145,25 @@ impl MenuAction {
                 control::open(logs.as_os_str())
             }
             Self::Redeploy => control::redeploy(&config, ControlAction::Redeploy, installed),
-            Self::Restart => control::restart(&config, &control::logs(&config, installed)?),
+            Self::Restart => {
+                control::restart(&config, &control::logs(&config, installed)?)?;
+                if installed {
+                    control::info("小狼毫 Rust 已重新啟動。");
+                }
+                Ok(())
+            }
             Self::RestartAndServe => {
                 control::stop(&config)?;
+                // The successor's tray icon appears once it serves; announce the restart there.
+                std::thread::spawn(|| {
+                    let banner = tray::banner("小狼毫 Rust 已重新啟動。", false);
+                    for _ in 0..50 {
+                        if tray::notify_resident(&banner) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                });
                 server::run(config)
             }
             Self::CompileSelection => staged_settings::compile(&config),
@@ -157,6 +191,22 @@ fn main() -> std::process::ExitCode {
             _ => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "expected two screen coordinates",
+            )),
+        }
+    } else if args
+        .peek()
+        .is_some_and(|arg| arg == "--notify" || arg == "--notify-error")
+    {
+        // Used by the auto-update scripts to report through the same Windows notification.
+        let error = args.next().is_some_and(|arg| arg == "--notify-error");
+        match (args.next(), args.next()) {
+            (Some(text), None) => {
+                tray::notify(&text.to_string_lossy(), error);
+                Ok(())
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected one notification message",
             )),
         }
     } else if let Some(action) = action {

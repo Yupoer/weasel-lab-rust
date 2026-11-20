@@ -22,9 +22,7 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_ICONINFORMATION, MessageBoxW, SW_SHOWNORMAL,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub(crate) const RESTART_AND_SERVE: &str = "--restart-and-serve";
 
@@ -176,7 +174,7 @@ pub(crate) fn installed_logs() -> io::Result<std::path::PathBuf> {
 }
 
 pub(crate) fn info(text: &str) {
-    message(text, MB_ICONINFORMATION);
+    crate::tray::notify(text, false);
 }
 
 fn unexpected_response() -> io::Error {
@@ -184,16 +182,7 @@ fn unexpected_response() -> io::Error {
 }
 
 pub(crate) fn show_error(error: &io::Error) {
-    message(
-        &format!("小狼毫 Rust 無法完成設定操作。\n\n{error}"),
-        MB_ICONERROR,
-    );
-}
-
-fn message(text: &str, kind: u32) {
-    let title = wide(OsStr::new("小狼毫 Rust"));
-    let text = wide(OsStr::new(text));
-    unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), kind) };
+    crate::tray::notify(&format!("無法完成操作：{error}"), true);
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {

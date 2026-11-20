@@ -1,0 +1,102 @@
+﻿#requires -Version 5.1
+# Weasel Rust sign-in auto-update. Started by the WeaselRustAutoUpdate scheduled task (signed-in user,
+# highest privileges, registered by enable-auto-update.ps1). Fetches the configured branch; when it moved,
+# builds, packages, installs with update-rust-machine.ps1, then restarts the server through the
+# non-elevated WeaselRustRestart task. Reports through Windows notifications; never asks for input.
+param([switch]$Force)
+$ErrorActionPreference = 'Stop'
+$root = Join-Path $env:LOCALAPPDATA 'WeaselRustLab\auto-update'
+$configPath = Join-Path $root 'config.json'
+$logDir = Join-Path $root 'logs'
+$log = Join-Path $logDir 'auto-update.log'
+$program = Join-Path ${env:ProgramW6432} 'WeaselRustLab'
+$server = Join-Path $program 'weasel-native-server.exe'
+$ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+
+function Write-Log([string]$message) {
+  Add-Content -LiteralPath $log -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $message" -Encoding UTF8
+}
+function Send-Notification([string]$text, [switch]$Failure) {
+  $kind = if ($Failure) { '--notify-error' } else { '--notify' }
+  & $server $kind $text
+}
+# Runs one external step, keeps its output in the log and fails on a nonzero exit.
+function Invoke-Step([string]$name, [string]$file, [string[]]$arguments) {
+  $out = Join-Path $logDir 'step.out'
+  $err = Join-Path $logDir 'step.err'
+  $quoted = @($arguments | ForEach-Object { '"' + $_ + '"' })
+  $process = Start-Process -FilePath $file -ArgumentList $quoted -Wait -PassThru -NoNewWindow `
+    -RedirectStandardOutput $out -RedirectStandardError $err
+  $text = (Get-Content -LiteralPath $out -Raw -ErrorAction SilentlyContinue)
+  foreach ($stream in $out, $err) {
+    Get-Content -LiteralPath $stream -ErrorAction SilentlyContinue | Add-Content -LiteralPath $log -Encoding UTF8
+  }
+  if ($process.ExitCode -ne 0) { throw "$name failed (exit $($process.ExitCode)); see $log" }
+  if ($text) { $text.Trim() } else { '' }
+}
+
+$mutex = [Threading.Mutex]::new($false, 'Local\WeaselRustAutoUpdate')
+if (!$mutex.WaitOne(0)) { return }
+try {
+  $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+  $source = $config.Source
+  $branch = $config.Branch
+  $env:Path = (Join-Path $env:USERPROFILE '.cargo\bin') + ';' + $env:Path
+  $env:GIT_TERMINAL_PROMPT = '0'
+  $env:GCM_INTERACTIVE = 'never'
+  $git = (Get-Command git.exe).Source
+
+  # The network can lag behind sign-in; try for about five minutes before giving up quietly.
+  $fetched = $false
+  for ($attempt = 1; $attempt -le 10 -and !$fetched; $attempt++) {
+    try { Invoke-Step 'git fetch' $git @('-C', $source, 'fetch', '--quiet', 'origin', $branch) | Out-Null; $fetched = $true }
+    catch { Write-Log "fetch attempt $attempt failed: $($_.Exception.Message)"; Start-Sleep -Seconds 30 }
+  }
+  if (!$fetched) { Write-Log 'repository unreachable; skipped this sign-in'; return }
+  $remote = Invoke-Step 'git rev-parse' $git @('-C', $source, 'rev-parse', "origin/$branch")
+  if (!$Force -and $remote -eq $config.InstalledCommit) { Write-Log "up to date at $remote"; return }
+  $short = $remote.Substring(0, 7)
+  Write-Log "updating to $remote"
+
+  Invoke-Step 'git checkout' $git @('-C', $source, 'checkout', '--quiet', '--force', '-B', $branch, "origin/$branch") | Out-Null
+  Invoke-Step 'git clean' $git @('-C', $source, 'clean', '--quiet', '-fd') | Out-Null
+  Invoke-Step 'build' $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $source 'coexistence\Build-NativeRust.ps1')) | Out-Null
+  $packages = Join-Path $root 'packages'
+  $package = Join-Path $packages $short
+  if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package -Recurse -Force }
+  Invoke-Step 'package' $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $source 'coexistence\New-RustPackage.ps1'),
+    '-Release', (Join-Path $source '.audit\native-release'), '-RimeDll', (Join-Path $program 'rime.dll'), '-Output', $package) | Out-Null
+
+  # The installed files themselves are the previous manifest, so no other install record can drift.
+  $next = Get-Content -LiteralPath (Join-Path $package 'install-manifest.json') -Raw | ConvertFrom-Json
+  $previous = @(foreach ($entry in $next) {
+    [pscustomobject]@{ Path = $entry.Path; Hash = (Get-FileHash -LiteralPath (Join-Path $program $entry.Path)).Hash }
+  })
+  $changed = @($next | Where-Object { $name = $_.Path; $_.Hash -ne ($previous | Where-Object Path -eq $name).Hash })
+  if ($changed.Count -eq 0) {
+    Write-Log "built $short; installed files already match"
+  } else {
+    $previousPath = Join-Path $root 'installed-manifest.json'
+    $previous | ConvertTo-Json | Set-Content -LiteralPath $previousPath -Encoding UTF8
+    Invoke-Step 'install' $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $source 'installer\update-rust-machine.ps1'),
+      '-PackageRoot', $package, '-PreviousManifest', $previousPath) | Out-Null
+    Invoke-Step 'restart' (Join-Path $env:windir 'System32\schtasks.exe') @('/run', '/tn', 'WeaselRustRestart') | Out-Null
+    Write-Log "installed $short ($(@($changed.Path) -join ', '))"
+    Send-Notification "小狼毫 Rust 已自動更新到 $short。重新開啟的程式會使用新版。"
+  }
+  $config.InstalledCommit = $remote
+  $config | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding UTF8
+
+  # Keep the three newest packages and rollback copies.
+  Get-ChildItem -LiteralPath $packages -Directory | Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 |
+    Remove-Item -Recurse -Force
+  Get-ChildItem -LiteralPath $program -Directory -Filter 'rollback-*' | Sort-Object Name -Descending | Select-Object -Skip 3 |
+    Remove-Item -Recurse -Force -ErrorAction Continue
+} catch {
+  Write-Log "failed: $($_.Exception.Message)"
+  Send-Notification "小狼毫 Rust 自動更新失敗：$($_.Exception.Message)" -Failure
+} finally {
+  $mutex.ReleaseMutex()
+  $mutex.Dispose()
+}
