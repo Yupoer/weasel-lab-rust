@@ -188,24 +188,6 @@ class CandidateObserver final : public Microsoft::WRL::RuntimeClass<ClassicCom, 
   }
 };
 
-class TextEditObserver final : public Microsoft::WRL::RuntimeClass<ClassicCom, ITfTextEditSink> {
- public:
-  unsigned changes = 0;
-  HRESULT status = S_OK;
-
-  STDMETHODIMP OnEndEdit(ITfContext*, TfEditCookie, ITfEditRecord* record) override {
-    ComPtr<IEnumTfRanges> ranges;
-    auto result = record->GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, nullptr, 0, &ranges);
-    if (result == S_OK) {
-      ComPtr<ITfRange> range;
-      result = ranges->Next(1, &range, nullptr);
-      if (result == S_OK) ++changes;
-    }
-    if (FAILED(result)) status = result;
-    return FAILED(result) ? result : S_OK;
-  }
-};
-
 struct KeyResult {
   bool tested;
   bool eaten;
@@ -323,12 +305,6 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   check(observer != nullptr, "Allocate candidate observer");
   DWORD ui_cookie = 0;
   require(source->AdviseSink(__uuidof(ITfUIElementSink), observer.Get(), &ui_cookie), "Observe private TSF candidate UI");
-  ComPtr<ITfSource> context_source;
-  require(context.As(&context_source), "Query TSF document source");
-  auto edits = Make<TextEditObserver>();
-  check(edits != nullptr, "Allocate text edit observer");
-  DWORD edit_cookie = 0;
-  require(context_source->AdviseSink(__uuidof(ITfTextEditSink), edits.Get(), &edit_cookie), "Observe TSF document text changes");
 
   auto* direct = new DirectThreadMgr(manager.Get());
   ComPtr<ITfThreadMgr> bridge;
@@ -349,16 +325,11 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
 
   std::wstring committed;
   const auto assert_preedit = [&](std::wstring_view preedit, const char* assertion) {
+    // External preedit keeps an application composition holding one placeholder space, like
+    // the original Weasel, so IMM32 clients receive commits as composition results.
     auto expected = committed;
-    if (inline_preedit) expected += preedit;
-    assert_document(context.Get(), client, expected, inline_preedit, assertion);
-  };
-  const auto assert_external_edits = [&](unsigned expected, const char* assertion) {
-    require(edits->status, "Observe text updates at the TSF document");
-    if (!inline_preedit && edits->changes != expected) {
-      std::cerr << "Host text changes: " << edits->changes << "; expected: " << expected << '\n';
-      throw std::runtime_error(assertion);
-    }
+    if (inline_preedit) expected += preedit; else expected += L' ';
+    assert_document(context.Get(), client, expected, true, assertion);
   };
 
   keys.assert_handled('1', 0x02, "Mandarin must handle the unfinished syllable");
@@ -372,7 +343,6 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
     long_preedit += kPreedit;
   }
   assert_preedit(long_preedit, "48 pending Zhuyin symbols did not respect the configured host preedit mode");
-  assert_external_edits(0, "Pending external preedit caused host text changes");
   {
     auto list = candidate_list();
     check(candidate_count(list.Get()) == 1 && candidate_text(list.Get(), 0) == kLongCandidate,
@@ -381,7 +351,6 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   keys.assert_handled(VK_RETURN, 0x1c, "Enter must commit the long Chinese phrase");
   committed = kLongCandidate;
   assert_document(context.Get(), client, committed, false, "Enter did not commit the Chinese phrase exactly once");
-  assert_external_edits(1, "Enter must make exactly one host text change");
   check(!observer->element, "Candidate UI stayed open after Enter");
 
   keys.compose();
@@ -407,7 +376,6 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   check(!keys.send(VK_CAPITAL, 0x3a, true).tested, "Caps Lock up must pass through while Shift is held");
   keys.send(VK_SHIFT, 0x2a, true);
   assert_preedit(kPreedit, "Caps Lock release during Shift must disarm the tap");
-  assert_external_edits(1, "Caps Lock or composing made an extra host text change");
   auto list = candidate_list();
   check(candidate_count(list.Get()) == 2, "The fixture must offer one dictionary and one Lua candidate");
   const auto first = candidate_text(list.Get(), 0);
@@ -425,7 +393,6 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   keys.assert_handled(VK_SPACE, 0x39, "Space must commit the active candidate");
   committed += kLuaCandidate;
   assert_document(context.Get(), client, committed, false, "Space did not commit the Lua candidate exactly once");
-  assert_external_edits(2, "Space must make exactly one host text change");
   check(!observer->element.has_value(), "Candidate UI stayed open after commit");
 
   keys.tap(VK_SHIFT, 0x2a);
@@ -445,7 +412,6 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   committed += candidate_text(list.Get(), selected);
   keys.tap(VK_SHIFT, 0x2a);
   assert_document(context.Get(), client, committed, false, "Shift commit_text must commit the active candidate once");
-  assert_external_edits(3, "Shift commit_text must make exactly one host text change");
   keys.assert_passthrough('1', 0x02, "Shift commit_text must still leave the next key in ASCII mode");
 
   keys.tap(VK_SHIFT, 0x36);
@@ -453,7 +419,6 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   check(observer->element.has_value(), "TSF candidate list must be active before Escape");
   keys.assert_handled(VK_ESCAPE, 0x01, "Escape must cancel Mandarin composition");
   assert_document(context.Get(), client, committed, false, "Escape changed the committed text");
-  assert_external_edits(3, "Escape must cancel external preedit without a host text change");
   check(!observer->element, "Candidate UI stayed open after Escape");
   std::cout << "preedit=" << (inline_preedit ? "inline" : "external")
             << " long_zhuyin=verified dictionary_and_lua_candidates=verified"
@@ -464,7 +429,6 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   require(direct->sink->OnSetFocus(FALSE), "Notify Rust TIP of document blur");
   require(tip->Deactivate(), "Deactivate Rust TIP");
   require(source->UnadviseSink(ui_cookie), "Unadvise candidate observer");
-  require(context_source->UnadviseSink(edit_cookie), "Unadvise text edit observer");
   require(document->Pop(TF_POPF_ALL), "Pop test TSF document");
   require(manager->Deactivate(), "Deactivate private TSF thread manager");
 }

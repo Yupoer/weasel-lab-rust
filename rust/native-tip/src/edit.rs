@@ -151,8 +151,20 @@ fn render_frame(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32, frame: Fr
     } = frame;
     let composition = composition.filter(|text| !text.preedit.is_empty());
     let inline = composition.as_ref().filter(|text| text.inline);
-    if commit.is_some() || inline.is_none() {
+    if commit.is_some() || composition.is_none() {
         end_composition(target, cookie, commit.as_deref())?;
+    }
+    if composition.is_some() && inline.is_none() && target.composition.borrow().is_none() {
+        // Like the original Weasel, keep an application composition open while composing in
+        // the candidate panel. IMM32 (CUAS) clients such as Zed only accept text that ends a
+        // composition, and the placeholder lets CUAS report the caret position.
+        let current = start_composition(shared, target, cookie)?;
+        let range = unsafe { current.GetRange()? };
+        unsafe {
+            range.SetText(cookie, TF_ST_CORRECTION, &[u16::from(b' ')])?;
+            range.Collapse(cookie, TF_ANCHOR_START)?;
+        }
+        set_selection(&target.context, cookie, &range)?;
     }
     if let Some(preedit) = inline {
         let text: Vec<u16> = preedit.preedit.encode_utf16().collect();
@@ -160,20 +172,7 @@ fn render_frame(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32, frame: Fr
         let current = target.composition.borrow().clone();
         let current = match current {
             Some(composition) => composition,
-            None => {
-                let insert = target.context.cast::<ITfInsertAtSelection>()?;
-                let context = target.context.cast::<ITfContextComposition>()?;
-                let range = unsafe { insert.InsertTextAtSelection(cookie, TF_IAS_QUERYONLY, &[])? };
-                let sink: ITfCompositionSink = CompositionSink {
-                    shared: Rc::downgrade(shared),
-                    target: Rc::downgrade(target),
-                    _module: ModuleRef::new(),
-                }
-                .into();
-                let composition = unsafe { context.StartComposition(cookie, &range, &sink)? };
-                *target.composition.borrow_mut() = Some(composition.clone());
-                composition
-            }
+            None => start_composition(shared, target, cookie)?,
         };
         let range = unsafe { current.GetRange()? };
         unsafe {
@@ -202,6 +201,21 @@ fn render_frame(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32, frame: Fr
         shared.hide(target);
     }
     Ok(())
+}
+
+fn start_composition(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32) -> Result<ITfComposition> {
+    let insert = target.context.cast::<ITfInsertAtSelection>()?;
+    let context = target.context.cast::<ITfContextComposition>()?;
+    let range = unsafe { insert.InsertTextAtSelection(cookie, TF_IAS_QUERYONLY, &[])? };
+    let sink: ITfCompositionSink = CompositionSink {
+        shared: Rc::downgrade(shared),
+        target: Rc::downgrade(target),
+        _module: ModuleRef::new(),
+    }
+    .into();
+    let composition = unsafe { context.StartComposition(cookie, &range, &sink)? };
+    *target.composition.borrow_mut() = Some(composition.clone());
+    Ok(composition)
 }
 
 fn end_composition(target: &Target, cookie: u32, commit: Option<&str>) -> Result<()> {
