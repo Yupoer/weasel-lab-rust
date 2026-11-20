@@ -12,8 +12,8 @@ $dest = Join-Path ${env:ProgramW6432} 'WeaselRustLab'
 $backup = Join-Path $dest ('rollback-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $log = Join-Path $package 'machine-update.log'
 $updatable = @('x64\weasel_rust_tip.dll', 'x86\weasel_rust_tip.dll',
-    'weasel-native-server.exe', 'weasel-native-register.exe')
-$files = $updatable + @('.weasel-rust-registration', 'rime.dll', 'start-rust-server.ps1')
+    'weasel-native-server.exe', 'weasel-native-register.exe', 'start-rust-server.ps1')
+$files = $updatable + @('.weasel-rust-registration', 'rime.dll')
 $next = Get-Content -LiteralPath (Join-Path $package 'install-manifest.json') -Raw | ConvertFrom-Json
 $previous = Get-Content -LiteralPath $PreviousManifest -Raw | ConvertFrom-Json
 $replacements = @($updatable | Where-Object { $name = $_; ($next | Where-Object Path -eq $name).Hash -ne ($previous | Where-Object Path -eq $name).Hash })

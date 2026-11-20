@@ -14,10 +14,12 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
+use std::time::Duration;
 use windows_sys::Win32::UI::Shell::{
-    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETFOCUS,
-    NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
-    Shell_NotifyIconGetRect, Shell_NotifyIconW,
+    NIF_GUID, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION, NIN_SELECT,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, w};
@@ -147,6 +149,85 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// A Windows notification banner (no buttons) for the tray icon.
+pub(crate) fn banner(text: &str, error: bool) -> NOTIFYICONDATAW {
+    let mut info = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        uFlags: NIF_INFO,
+        dwInfoFlags: if error { NIIF_ERROR } else { NIIF_INFO },
+        ..Default::default()
+    };
+    fill(&mut info.szInfoTitle, PROFILE_NAME);
+    fill(&mut info.szInfo, text);
+    info
+}
+
+/// Shows the banner on the running server's resident tray icon. False when no server owns one
+/// or Windows refuses the icon (for example a build outside the installed program directory).
+pub(crate) fn notify_resident(banner: &NOTIFYICONDATAW) -> bool {
+    let class: Vec<_> = RESIDENT_TRAY_CLASS.encode_utf16().chain([0]).collect();
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), null()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut modify = *banner;
+    modify.hWnd = hwnd;
+    modify.uFlags |= NIF_GUID;
+    modify.guidItem = ICON_GUID;
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &modify) != 0 }
+}
+
+/// Shows a Windows notification, on the resident tray icon when possible and otherwise on a
+/// short-lived icon of this process, which is kept until the banner has been read.
+pub(crate) fn notify(text: &str, error: bool) {
+    let mut info = banner(text, error);
+    if notify_resident(&info) {
+        return;
+    }
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
+    };
+    if window.is_null() {
+        eprintln!("Weasel Rust notification: {}", io::Error::last_os_error());
+        return;
+    }
+    info.hWnd = window;
+    info.uID = 1;
+    info.uFlags |= NIF_ICON | NIF_TIP;
+    fill(&mut info.szTip, PROFILE_NAME);
+    unsafe { LoadIconMetric(GetModuleHandleW(null()), 100 as _, LIM_SMALL, &mut info.hIcon) };
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &info) } != 0 {
+        thread::sleep(Duration::from_secs(6));
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &info) };
+    } else {
+        eprintln!("Weasel Rust notification: {}", io::Error::last_os_error());
+    }
+    unsafe {
+        DestroyIcon(info.hIcon);
+        DestroyWindow(window);
+    }
+}
+
+fn fill(target: &mut [u16], text: &str) {
+    let limit = target.len() - 1;
+    for (unit, value) in target.iter_mut().zip(text.encode_utf16().take(limit)) {
+        *unit = value;
     }
 }
 
