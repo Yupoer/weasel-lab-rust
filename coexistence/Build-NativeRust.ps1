@@ -1,4 +1,4 @@
-#requires -Version 7.0
+#requires -Version 5.1
 param([string]$X86Sysroot)
 
 $ErrorActionPreference = 'Stop'
@@ -16,12 +16,12 @@ try {
   $targets = @(
     @{ Package = 'native-server'; Image = 'weasel-native-server.exe'; Artifact = 'weasel-native-server.exe' },
     @{ Package = 'native-tip'; Image = 'weasel_rust_tip.dll'; Artifact = 'x64/weasel_rust_tip.dll' },
-    @{ Package = 'native-register'; Image = 'weasel-native-register.exe'; Artifact = 'weasel-native-register.exe' }
+    @{ Package = 'native-register'; Image = 'weasel-native-register.exe'; Artifact = 'weasel-native-register.exe'; Features = @('--features', 'disposable-vm') }
   )
   foreach ($entry in $targets) {
     $packageRoot = Join-Path $source "rust/$($entry.Package)"
     $env:CARGO_TARGET_DIR = Join-Path $packageRoot 'target'
-    cargo build --offline --locked --release --manifest-path (Join-Path $packageRoot 'Cargo.toml')
+    cargo build --locked --release @($entry.Features) --manifest-path (Join-Path $packageRoot 'Cargo.toml')
     if ($LASTEXITCODE -ne 0) { throw "Release build failed for $($entry.Package)." }
     Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "release/$($entry.Image)") `
       -Destination (Join-Path $output $entry.Artifact)
@@ -31,7 +31,7 @@ try {
     $env:CARGO_ENCODED_RUSTFLAGS = @('--sysroot', $sysroot) -join [char]31
   }
   $env:CARGO_TARGET_DIR = Join-Path $source 'rust/native-tip/target'
-  cargo build --offline --locked --release --target i686-pc-windows-msvc `
+  cargo build --locked --release --target i686-pc-windows-msvc `
     --manifest-path (Join-Path $source 'rust/native-tip/Cargo.toml')
   if ($LASTEXITCODE -ne 0) { throw '32-bit Release build failed for native-tip.' }
   Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'i686-pc-windows-msvc/release/weasel_rust_tip.dll') `

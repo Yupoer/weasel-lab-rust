@@ -7,7 +7,11 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use weasel_rime_engine::DataMode;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-pub(crate) const INSTALLED_ROOT: &str = r"D:\WeaselRustLabData\runtime";
+/// Per-user runtime data root of an installed Weasel Rust, under `%LOCALAPPDATA%`.
+pub(crate) fn installed_root() -> io::Result<PathBuf> {
+    let base = env::var_os("LOCALAPPDATA").ok_or_else(|| invalid("LOCALAPPDATA is required"))?;
+    Ok(PathBuf::from(base).join("WeaselRustLab").join("runtime"))
+}
 
 pub(crate) struct Config {
     pub dll: PathBuf,
@@ -57,7 +61,7 @@ impl Config {
             .ok_or_else(|| invalid("server path has no directory"))?;
         Self::from_paths(
             program.join("rime.dll"),
-            PathBuf::from(INSTALLED_ROOT),
+            installed_root()?,
             DataMode::AlreadyDeployed,
         )
     }

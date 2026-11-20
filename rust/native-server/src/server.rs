@@ -13,7 +13,7 @@ use weasel_rime_engine::settings::INLINE_PREEDIT_CHOICE;
 use weasel_rime_engine::{Config as RimeConfig, DataMode, Engine, KeyEvent, Session};
 use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 
-use crate::data::{Config, INSTALLED_ROOT};
+use crate::data::{Config, installed_root};
 use crate::deploy::stabilize_shared_config_times;
 use crate::dictionary;
 use crate::frontend::{self, INLINE, LABEL_FORMAT};
@@ -157,11 +157,11 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             }
         })?;
     println!("Weasel Rust server ready (librime {})", engine.version()?);
-    let _tray = if config
-        .user
-        .parent()
-        .is_some_and(|root| root.as_os_str().eq_ignore_ascii_case(INSTALLED_ROOT))
-    {
+    let installed = installed_root()?;
+    let _tray = if config.user.parent().is_some_and(|root| {
+        root.as_os_str()
+            .eq_ignore_ascii_case(installed.as_os_str())
+    }) {
         match crate::tray::start() {
             Ok(tray) => Some(tray),
             Err(error) => {

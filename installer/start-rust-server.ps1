@@ -2,8 +2,8 @@
 $ErrorActionPreference = 'Stop'
 $program = Join-Path $PSScriptRoot 'weasel-native-server.exe'
 $engine = Join-Path $PSScriptRoot 'rime.dll'
-$data = 'D:\WeaselRustLabData\runtime'
-$logs = 'D:\WeaselRustLabData\logs'
+$data = Join-Path $env:LOCALAPPDATA 'WeaselRustLab\runtime'
+$logs = Join-Path $env:LOCALAPPDATA 'WeaselRustLab\logs'
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ([IO.File]::ReadAllText((Join-Path $data '.weasel-rust-owner')).Trim() -ne 'weasel-rust-v1') {
   throw 'Unexpected Rust Rime data root.'

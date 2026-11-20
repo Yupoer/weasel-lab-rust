@@ -297,7 +297,9 @@ mod windows {
             user.join("weasel.custom.yaml"),
             "patch:\n  app_options/ascii-fixture.exe/ascii_mode: true\n  app_options/pipe-smoke.exe/inline_preedit: true\n",
         )?;
+        // A checkout with CRLF endings (Windows core.autocrlf) must not defeat the multi-line replacement below.
         let schema = include_str!("../../rime-engine/examples/fixtures/probe.schema.yaml")
+            .replace("\r\n", "\n")
             .replace("SCHEMA_ID", "rust_probe")
             .replace(
                 "ascii_composer:\n  switch_key:\n    Shift_L: SHIFT_STYLE\n    Shift_R: noop\n",
