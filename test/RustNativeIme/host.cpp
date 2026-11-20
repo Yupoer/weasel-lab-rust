@@ -199,14 +199,17 @@ struct Keys {
 
   KeyResult send(WPARAM key, UINT scan, bool up) const {
     const LPARAM code = static_cast<LPARAM>((up ? 0xc0000000u : 0) | (scan << 16) | 1);
+    // IMM32 (CUAS) hosts test a key from ImmProcessKey and deliver it later with a rebuilt
+    // lParam; the TIP must still recognize the pair and send the key to Rime only once.
+    const LPARAM delivered = code & static_cast<LPARAM>(0xc0000000u);
     BOOL tested = FALSE;
     BOOL eaten = FALSE;
     if (up) {
       require(sink->OnTestKeyUp(context, key, code, &tested), "OnTestKeyUp");
-      if (tested) require(sink->OnKeyUp(context, key, code, &eaten), "OnKeyUp");
+      if (tested) require(sink->OnKeyUp(context, key, delivered, &eaten), "OnKeyUp");
     } else {
       require(sink->OnTestKeyDown(context, key, code, &tested), "OnTestKeyDown");
-      if (tested) require(sink->OnKeyDown(context, key, code, &eaten), "OnKeyDown");
+      if (tested) require(sink->OnKeyDown(context, key, delivered, &eaten), "OnKeyDown");
     }
     pump_messages();
     return {tested != FALSE, eaten != FALSE};

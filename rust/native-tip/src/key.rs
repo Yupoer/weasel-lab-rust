@@ -1,7 +1,6 @@
 use weasel_native_protocol::Request;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, ToUnicodeEx};
-use windows::Win32::UI::WindowsAndMessaging::GetMessageTime;
 
 const SHIFT: i32 = 1;
 const CONTROL: i32 = 1 << 2;
@@ -9,12 +8,22 @@ const ALT: i32 = 1 << 3;
 const SUPER: i32 = 1 << 26;
 const RELEASE: i32 = 1 << 30;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) struct KeyMessage {
     vkey: u32,
     data: u32,
-    time: i32,
     release: bool,
+}
+
+// OnTestKeyDown and OnKeyDown for one key must match even when they arrive through different
+// paths. With a composition open, IMM32 (CUAS) clients such as Zed test the key from
+// ImmProcessKey and deliver it later as VK_PROCESSKEY, with a different message time and
+// a rebuilt lParam. Like the original Weasel's pending flag, compare only the virtual key and
+// direction; OnKeyDown clears the record, so the next physical press is always processed.
+impl PartialEq for KeyMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.vkey == other.vkey && self.release == other.release
+    }
 }
 
 impl KeyMessage {
@@ -22,7 +31,6 @@ impl KeyMessage {
         Self {
             vkey: key.0 as u32,
             data: data.0 as u32,
-            time: unsafe { GetMessageTime() },
             release,
         }
     }
