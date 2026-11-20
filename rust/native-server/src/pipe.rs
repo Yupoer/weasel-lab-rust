@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use weasel_native_protocol::MAX_MESSAGE;
@@ -191,6 +192,28 @@ impl Pipe {
     }
 }
 
+/// The program image a path stands for. update-rust-machine.ps1 moves a running image into
+/// `<program>\rollback-YYYYMMDD-HHMMSS`, so a server started before an update and a client
+/// started after it are still the same installation.
+fn installed_image(path: &Path) -> PathBuf {
+    let rollback = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("rollback-"))
+        .is_some_and(|stamp| {
+            stamp.len() == 15
+                && stamp
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() })
+        });
+    match (rollback, path.parent().and_then(Path::parent), path.file_name()) {
+        (true, Some(program), Some(name)) => program.join(name),
+        _ => path.to_owned(),
+    }
+}
+
 fn same_program(pid: u32) -> bool {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
@@ -209,9 +232,9 @@ fn same_program(pid: u32) -> bool {
     let Ok(server_path) = std::env::current_exe() else {
         return false;
     };
-    if !server_path
+    if !installed_image(&server_path)
         .as_os_str()
-        .eq_ignore_ascii_case(client_path.as_os_str())
+        .eq_ignore_ascii_case(installed_image(Path::new(&client_path)).as_os_str())
     {
         return false;
     }

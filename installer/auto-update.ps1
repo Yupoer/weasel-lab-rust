@@ -84,9 +84,24 @@ try {
     $previous | ConvertTo-Json | Set-Content -LiteralPath $previousPath -Encoding UTF8
     Invoke-Step 'install' $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $source 'installer\update-rust-machine.ps1'),
       '-PackageRoot', $package, '-PreviousManifest', $previousPath) | Out-Null
-    Invoke-Step 'restart' (Join-Path $env:windir 'System32\schtasks.exe') @('/run', '/tn', 'WeaselRustRestart') | Out-Null
     Write-Log "installed $short ($(@($changed.Path) -join ', '))"
-    Send-Notification "小狼毫 Rust 已自動更新到 $short。重新開啟的程式會使用新版。"
+    # The restart task's own result is conhost's; confirm a new server process instead.
+    $running = { @(Get-Process weasel-native-server -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path -and $_.Path.StartsWith($program, [StringComparison]::OrdinalIgnoreCase) }) }
+    $before = @(& $running | ForEach-Object Id)
+    Invoke-Step 'restart' (Join-Path $env:windir 'System32\schtasks.exe') @('/run', '/tn', 'WeaselRustRestart') | Out-Null
+    $restarted = $false
+    for ($wait = 0; $wait -lt 30 -and !$restarted; $wait++) {
+      Start-Sleep -Seconds 1
+      $restarted = @(& $running | Where-Object { $_.Id -notin $before -and $_.Path -ieq $server }).Count -gt 0
+    }
+    if ($restarted) {
+      Write-Log 'server restarted'
+      Send-Notification "小狼毫 Rust 已自動更新到 $short。重新開啟的程式會使用新版。"
+    } else {
+      Write-Log 'server did not restart'
+      Send-Notification "小狼毫 Rust 已安裝 $short，但服務沒有自動重新啟動。請登出再登入。" -Failure
+    }
   }
   $config.InstalledCommit = $remote
   $config | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding UTF8
