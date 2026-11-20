@@ -17,9 +17,10 @@ New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 function Write-Log([string]$message) {
   Add-Content -LiteralPath $log -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $message" -Encoding UTF8
 }
+$script:notifier = $server
 function Send-Notification([string]$text, [switch]$Failure) {
   $kind = if ($Failure) { '--notify-error' } else { '--notify' }
-  & $server $kind $text
+  & $script:notifier $kind $text
 }
 # Runs one external step, keeps its output in the log and fails on a nonzero exit.
 function Invoke-Step([string]$name, [string]$file, [string[]]$arguments) {
@@ -67,6 +68,8 @@ try {
   if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package -Recurse -Force }
   Invoke-Step 'package' $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $source 'coexistence\New-RustPackage.ps1'),
     '-Release', (Join-Path $source '.audit\native-release'), '-RimeDll', (Join-Path $program 'rime.dll'), '-Output', $package) | Out-Null
+  # Report with the new build: an older installed server may not support --notify yet.
+  $script:notifier = Join-Path $package 'weasel-native-server.exe'
 
   # The installed files themselves are the previous manifest, so no other install record can drift.
   $next = Get-Content -LiteralPath (Join-Path $package 'install-manifest.json') -Raw | ConvertFrom-Json
