@@ -50,10 +50,27 @@ struct Activation {
     indicator: Option<Rc<ModeIndicator>>,
 }
 
+#[derive(Clone)]
+pub(crate) enum Composition {
+    /// Holds the preedit text, so losing it loses the user's composition.
+    Inline(ITfComposition),
+    /// Holds one space while Rime composes in the candidate panel. It only routes commits and
+    /// the caret for IMM32 (CUAS) clients, so the application may end or refuse it freely.
+    Placeholder(ITfComposition),
+}
+
+impl Composition {
+    pub(crate) fn handle(&self) -> &ITfComposition {
+        match self {
+            Self::Inline(handle) | Self::Placeholder(handle) => handle,
+        }
+    }
+}
+
 pub(crate) struct Target {
     pub(crate) context: ITfContext,
     pub(crate) document: ITfDocumentMgr,
-    pub(crate) composition: RefCell<Option<ITfComposition>>,
+    pub(crate) composition: RefCell<Option<Composition>>,
     pub(crate) presentation: RefCell<Option<Rc<Presentation>>>,
     pub(crate) retired: Cell<bool>,
     pub(crate) revision: Cell<u64>,
@@ -305,6 +322,13 @@ impl Shared {
             activation.id
         };
         if target.composition.borrow().is_some() || target.pending_writes.get() != 0 {
+            let _ = edit::cancel(self, target, id);
+        }
+    }
+
+    pub(crate) fn drop_placeholder(self: &Rc<Self>, target: &Rc<Target>) {
+        let id = self.state.borrow().activation.as_ref().map(|activation| activation.id);
+        if let Some(id) = id {
             let _ = edit::cancel(self, target, id);
         }
     }
@@ -562,7 +586,11 @@ impl ITfTextEditSink_Impl for Tip_Impl {
         if unsafe { record.ok()?.GetSelectionStatus()? }.as_bool()
             && edit::selection_left_composition(&target, cookie)?
         {
-            self.shared.abort(&target);
+            if matches!(*target.composition.borrow(), Some(Composition::Placeholder(_))) {
+                self.shared.drop_placeholder(&target);
+            } else {
+                self.shared.abort(&target);
+            }
         }
         Ok(())
     }

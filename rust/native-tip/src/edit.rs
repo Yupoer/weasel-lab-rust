@@ -1,6 +1,6 @@
 use crate::ModuleRef;
 use crate::candidates::Panel;
-use crate::service::{Shared, Target};
+use crate::service::{Composition, Shared, Target};
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -41,9 +41,13 @@ impl ITfCompositionSink_Impl for CompositionSink_Impl {
             return Ok(());
         };
         let current = target.composition.borrow().clone();
-        if current.is_some() && current.as_ref() == composition.as_ref() {
+        if let Some(current) = current
+            && Some(current.handle()) == composition.as_ref()
+        {
             target.composition.borrow_mut().take();
-            if let Some(shared) = self.shared.upgrade() {
+            if let Composition::Inline(_) = current
+                && let Some(shared) = self.shared.upgrade()
+            {
                 shared.composition_lost(&target);
             }
             let range = unsafe { composition.ok()?.GetRange()? };
@@ -157,23 +161,30 @@ fn render_frame(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32, frame: Fr
     if composition.is_some() && inline.is_none() && target.composition.borrow().is_none() {
         // Like the original Weasel, keep an application composition open while composing in
         // the candidate panel. IMM32 (CUAS) clients such as Zed only accept text that ends a
-        // composition, and the placeholder lets CUAS report the caret position.
-        let current = start_composition(shared, target, cookie)?;
-        let range = unsafe { current.GetRange()? };
-        unsafe {
-            range.SetText(cookie, TF_ST_CORRECTION, &[u16::from(b' ')])?;
-            range.Collapse(cookie, TF_ANCHOR_START)?;
+        // composition, and the placeholder lets CUAS report the caret position. Applications
+        // that refuse it, such as some games, still receive commits by insertion.
+        let placeholder = (|| {
+            let current = start_composition(shared, target, cookie, Composition::Placeholder)?;
+            let range = unsafe { current.GetRange()? };
+            unsafe {
+                range.SetText(cookie, TF_ST_CORRECTION, &[u16::from(b' ')])?;
+                range.Collapse(cookie, TF_ANCHOR_START)?;
+            }
+            set_selection(&target.context, cookie, &range)
+        })();
+        if placeholder.is_err() {
+            end_composition(target, cookie, None)?;
         }
-        set_selection(&target.context, cookie, &range)?;
     }
     if let Some(preedit) = inline {
         let text: Vec<u16> = preedit.preedit.encode_utf16().collect();
         let caret = preedit.preedit[..preedit.caret].encode_utf16().count() as i32;
-        let current = target.composition.borrow().clone();
+        let current = target.composition.borrow().as_ref().map(|c| c.handle().clone());
         let current = match current {
             Some(composition) => composition,
-            None => start_composition(shared, target, cookie)?,
+            None => start_composition(shared, target, cookie, Composition::Inline)?,
         };
+        *target.composition.borrow_mut() = Some(Composition::Inline(current.clone()));
         let range = unsafe { current.GetRange()? };
         unsafe {
             range.SetText(cookie, 0, &text)?;
@@ -203,7 +214,12 @@ fn render_frame(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32, frame: Fr
     Ok(())
 }
 
-fn start_composition(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32) -> Result<ITfComposition> {
+fn start_composition(
+    shared: &Rc<Shared>,
+    target: &Rc<Target>,
+    cookie: u32,
+    kind: fn(ITfComposition) -> Composition,
+) -> Result<ITfComposition> {
     let insert = target.context.cast::<ITfInsertAtSelection>()?;
     let context = target.context.cast::<ITfContextComposition>()?;
     let range = unsafe { insert.InsertTextAtSelection(cookie, TF_IAS_QUERYONLY, &[])? };
@@ -214,13 +230,13 @@ fn start_composition(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32) -> R
     }
     .into();
     let composition = unsafe { context.StartComposition(cookie, &range, &sink)? };
-    *target.composition.borrow_mut() = Some(composition.clone());
+    *target.composition.borrow_mut() = Some(kind(composition.clone()));
     Ok(composition)
 }
 
 fn end_composition(target: &Target, cookie: u32, commit: Option<&str>) -> Result<()> {
     let text: Vec<u16> = commit.unwrap_or_default().encode_utf16().collect();
-    let composition = target.composition.borrow().clone();
+    let composition = target.composition.borrow().as_ref().map(|c| c.handle().clone());
     if let Some(composition) = composition {
         let range = unsafe { composition.GetRange()? };
         // The composition sink can fire while setting empty text or ending explicitly.
@@ -277,7 +293,7 @@ fn selection(context: &ITfContext, cookie: u32) -> Result<Option<ITfRange>> {
 }
 
 pub(crate) fn selection_left_composition(target: &Target, cookie: u32) -> Result<bool> {
-    let composition = target.composition.borrow().clone();
+    let composition = target.composition.borrow().as_ref().map(|c| c.handle().clone());
     let Some(composition) = composition else {
         return Ok(false);
     };
