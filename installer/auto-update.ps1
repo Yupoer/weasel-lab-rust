@@ -63,6 +63,17 @@ try {
   Invoke-Step 'git checkout' $git @('-C', $source, 'checkout', '--quiet', '--force', '-B', $branch, "origin/$branch") | Out-Null
   Invoke-Step 'git clean' $git @('-C', $source, 'clean', '--quiet', '-fd') | Out-Null
   Invoke-Step 'build' $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $source 'coexistence\Build-NativeRust.ps1')) | Out-Null
+  # League of Legends refuses to load an unknown unsigned TIP. When this machine trusts a local code-signing
+  # certificate (enable-code-signing.ps1), sign the TIPs before packaging so the manifest records signed files.
+  $signer = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+    Where-Object Subject -eq 'CN=Weasel Rust Local Code Signing' | Sort-Object NotAfter -Descending | Select-Object -First 1
+  if ($signer) {
+    foreach ($arch in 'x64', 'x86') {
+      $dll = Join-Path $source ".audit\native-release\$arch\weasel_rust_tip.dll"
+      $signature = Set-AuthenticodeSignature -LiteralPath $dll -Certificate $signer -HashAlgorithm SHA256
+      if ($signature.Status -ne 'Valid') { throw "Signing $arch TIP returned $($signature.Status): $($signature.StatusMessage)" }
+    }
+  }
   $packages = Join-Path $root 'packages'
   $package = Join-Path $packages $short
   if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package -Recurse -Force }
