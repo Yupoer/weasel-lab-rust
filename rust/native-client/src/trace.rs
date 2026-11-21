@@ -17,8 +17,18 @@ fn open() -> Option<Mutex<File>> {
     }
     let exe = std::env::current_exe().ok()?;
     let name = exe.file_stem()?.to_string_lossy().replace(' ', "_");
-    let path = logs.join(format!("tip-{name}-{}.log", unsafe { GetCurrentProcessId() }));
-    OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    let file = format!("tip-{name}-{}.log", unsafe { GetCurrentProcessId() });
+    let open = |directory: PathBuf| {
+        std::fs::create_dir_all(&directory).ok()?;
+        OpenOptions::new().create(true).append(true).open(directory.join(&file)).ok()
+    };
+    // A low-integrity or restricted host cannot write to LocalAppData but can write to LocalLow.
+    open(logs)
+        .or_else(|| {
+            let profile = PathBuf::from(std::env::var_os("USERPROFILE")?);
+            open(profile.join(r"AppData\LocalLow\WeaselRustLab\logs"))
+        })
+        .map(Mutex::new)
 }
 
 pub fn enabled() -> bool {
