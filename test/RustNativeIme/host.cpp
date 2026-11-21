@@ -48,8 +48,14 @@ void verify_server(DWORD expected_pid) {
   if (!GetUserNameW(user, &units) || !ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
     throw std::system_error(GetLastError(), std::system_category(), "Identify test account");
   }
-  check(_wcsicmp(user, L"CodexSandboxOffline") == 0, "Run only as CodexSandboxOffline");
-  const std::wstring name = L"\\\\.\\pipe\\WeaselRust.v1." + std::to_wstring(session_id) + L".codexsandboxoffline";
+  wchar_t suffix[128]{};
+  const DWORD suffix_length =
+      GetEnvironmentVariableW(L"WEASEL_RUST_PIPE_SUFFIX", suffix, static_cast<DWORD>(std::size(suffix)));
+  check(suffix_length > 0 && suffix_length < std::size(suffix),
+        "Set WEASEL_RUST_PIPE_SUFFIX so the test never reaches the signed-in user's IME");
+  std::wstring account(user);
+  for (auto& unit : account) unit = static_cast<wchar_t>(towlower(unit));
+  const std::wstring name = L"\\\\.\\pipe\\WeaselRust.v1." + std::to_wstring(session_id) + L"." + account + L"." + suffix;
   HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
   if (pipe == INVALID_HANDLE_VALUE) {
     throw std::system_error(GetLastError(), std::system_category(), "Connect to the sandbox Rust pipe");
