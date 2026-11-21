@@ -203,7 +203,11 @@ pub fn pipe_name() -> io::Result<Vec<u16>> {
         return Err(io::Error::last_os_error());
     }
     let user = String::from_utf16_lossy(&user[..units as usize - 1]).to_lowercase();
-    Ok(format!(r"\\.\pipe\WeaselRust.v1.{session}.{user}")
+    // Tests run their own server next to the signed-in user's and select it with a suffix.
+    let suffix = std::env::var("WEASEL_RUST_PIPE_SUFFIX")
+        .map(|suffix| format!(".{suffix}"))
+        .unwrap_or_default();
+    Ok(format!(r"\\.\pipe\WeaselRust.v1.{session}.{user}{suffix}")
         .encode_utf16()
         .chain([0])
         .collect())

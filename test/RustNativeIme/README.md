@@ -1,6 +1,6 @@
 # Verify the Rust IME without registering it
 
-Run `Verify.ps1` under `CodexSandboxOffline`. Use PowerShell 7, the Visual Studio C++ tools, and a Windows SDK. Get a reviewed Rust TIP DLL, its server executable, and a trusted librime 1.17.0 DLL with the Lua plugin.
+Run `Verify.ps1` from any account, in Windows PowerShell 5.1 or PowerShell 7. Use the Visual Studio C++ tools and a Windows SDK. The runner gives its server and host a private pipe through `WEASEL_RUST_PIPE_SUFFIX`, so the signed-in user's IME keeps working during the test. Get a reviewed Rust TIP DLL, its server executable, and a trusted librime 1.17.0 DLL with the Lua plugin.
 
 ```powershell
 ./test/RustNativeIme/Verify.ps1 -TipDll $tipDll -NativeServer $serverExe -RimeDll $rimeDll
