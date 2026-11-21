@@ -1,6 +1,7 @@
 use crate::ModuleRef;
 use crate::candidates::Panel;
 use crate::service::{Composition, Shared, Target};
+use weasel_native_client::trace;
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -45,6 +46,10 @@ impl ITfCompositionSink_Impl for CompositionSink_Impl {
             && Some(current.handle()) == composition.as_ref()
         {
             target.composition.borrow_mut().take();
+            trace!("application ended the {} composition", match current {
+                Composition::Inline(_) => "inline",
+                Composition::Placeholder(_) => "placeholder",
+            });
             if let Composition::Inline(_) = current
                 && let Some(shared) = self.shared.upgrade()
             {
@@ -68,6 +73,9 @@ pub(crate) fn apply(shared: &Rc<Shared>, target: &Rc<Target>, id: u32, frame: Fr
             return Ok(());
         }
         let result = render_frame(&shared, &target, cookie, frame);
+        if let Err(error) = &result {
+            trace!("render failed: {error}");
+        }
         if result.is_err() {
             let _ = end_composition(&target, cookie, None);
             shared.composition_lost(&target);
@@ -172,7 +180,8 @@ fn render_frame(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32, frame: Fr
             }
             set_selection(&target.context, cookie, &range)
         })();
-        if placeholder.is_err() {
+        if let Err(error) = placeholder {
+            trace!("placeholder refused: {error}");
             end_composition(target, cookie, None)?;
         }
     }
