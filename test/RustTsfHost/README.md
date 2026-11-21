@@ -1,4 +1,4 @@
-Build and compare the Release TSF DLLs from a PowerShell 7 terminal on Windows with Visual Studio C++ tools and a Windows SDK. Use the same architecture for both DLLs and the host.
+Build and compare the Release TSF DLLs from Windows PowerShell 5.1 or PowerShell 7 on Windows with Visual Studio C++ tools and a Windows SDK. Use the same architecture for both DLLs and the host.
 
 ```powershell
 pwsh -File test/RustTsfHost/Verify.ps1 -Baseline C:\build\legacy\weasellabx64.dll -Rust C:\build\rust\weasellabx64.dll
