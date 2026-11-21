@@ -167,6 +167,21 @@ class ReadDocument final : public Microsoft::WRL::RuntimeClass<ClassicCom, ITfEd
   }
 };
 
+class MoveCaretToStart final : public Microsoft::WRL::RuntimeClass<ClassicCom, ITfEditSession> {
+  ComPtr<ITfContext> context_;
+
+ public:
+  explicit MoveCaretToStart(ITfContext* context) : context_(context) {}
+
+  STDMETHODIMP DoEditSession(TfEditCookie cookie) override {
+    ComPtr<ITfRange> start;
+    HRESULT result = context_->GetStart(cookie, &start);
+    if (FAILED(result)) return result;
+    TF_SELECTION selection{start.Get(), {TF_AE_NONE, FALSE}};
+    return context_->SetSelection(cookie, 1, &selection);
+  }
+};
+
 class CandidateObserver final : public Microsoft::WRL::RuntimeClass<ClassicCom, ITfUIElementSink> {
  public:
   std::optional<DWORD> element;
@@ -423,6 +438,43 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   keys.assert_handled(VK_ESCAPE, 0x01, "Escape must cancel Mandarin composition");
   assert_document(context.Get(), client, committed, false, "Escape changed the committed text");
   check(!observer->element, "Candidate UI stayed open after Escape");
+
+  if (!inline_preedit) {
+    // IMM32 games and editors may end the composition through CUAS while Rime still composes
+    // in the panel. Losing the placeholder must not lose what the user typed.
+    keys.compose();
+    assert_preedit(kPreedit, "18 did not open the placeholder before the application ended it");
+    ComPtr<ITfContextOwnerCompositionServices> owner;
+    require(context.As(&owner), "Query TSF composition owner services");
+    require(owner->TerminateComposition(nullptr), "End the composition as the application");
+    pump_messages();
+    assert_document(context.Get(), client, committed, false, "The ended placeholder stayed in the document");
+    check(observer->element.has_value(), "Ending the placeholder discarded the Rime composition");
+    list = candidate_list();
+    require(list->GetSelection(&selected), "Read the candidate after the application ended the placeholder");
+    committed += candidate_text(list.Get(), selected);
+    keys.assert_handled(VK_SPACE, 0x39, "Space must commit after the application ended the placeholder");
+    assert_document(context.Get(), client, committed, false, "The commit after an ended placeholder was lost");
+
+    keys.compose();
+    assert_preedit(kPreedit, "18 did not open the placeholder before the caret moved");
+    auto move = Make<MoveCaretToStart>(context.Get());
+    check(move != nullptr, "Allocate caret move edit session");
+    HRESULT moved = E_PENDING;
+    require(context->RequestEditSession(client, move.Get(), TF_ES_SYNC | TF_ES_READWRITE, &moved),
+            "Request the application caret move");
+    require(moved, "Move the caret as the application");
+    pump_messages();
+    assert_document(context.Get(), client, committed, false, "The placeholder stayed behind after the caret moved");
+    check(observer->element.has_value(), "Moving the caret discarded the Rime composition");
+    list = candidate_list();
+    require(list->GetSelection(&selected), "Read the candidate after the caret moved");
+    committed = candidate_text(list.Get(), selected) + committed;
+    keys.assert_handled(VK_SPACE, 0x39, "Space must commit after the caret moved");
+    assert_document(context.Get(), client, committed, false, "The commit did not land at the moved caret");
+    std::cout << "app_ended_placeholder=verified caret_left_placeholder=verified\n";
+  }
+
   std::cout << "preedit=" << (inline_preedit ? "inline" : "external")
             << " long_zhuyin=verified dictionary_and_lua_candidates=verified"
                " enter_commit_once=verified space_commit_once=verified escape_cancel=verified\n";
