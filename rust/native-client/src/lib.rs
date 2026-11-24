@@ -2,6 +2,7 @@
 
 mod peer;
 mod pipe;
+pub mod trace;
 #[cfg(test)]
 mod tests;
 
@@ -238,13 +239,18 @@ impl Worker {
 
     fn prepare(&mut self, deadline: Instant) -> Option<&mut Pipe> {
         if self.pipe.is_none() {
-            let mut pipe = Pipe::open(&self.name, deadline).ok()?;
-            if !matches!(
-                pipe.exchange(&self.open_request, deadline, || true),
-                Ok(Some(Reply::Input(_)))
-            ) {
+            let mut pipe = Pipe::open(&self.name, deadline)
+                .inspect_err(|error| trace!("pipe open failed: {error}"))
+                .ok()?;
+            let opened = pipe.exchange(&self.open_request, deadline, || true);
+            if !matches!(opened, Ok(Some(Reply::Input(_)))) {
+                trace!("session open failed: {}", match opened {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "unexpected reply".into(),
+                });
                 return None;
             }
+            trace!("session opened");
             self.pipe = Some(pipe);
         }
         self.pipe.as_mut()

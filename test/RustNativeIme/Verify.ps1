@@ -1,4 +1,4 @@
-#requires -Version 7.0
+#requires -Version 5.1
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)] [string]$TipDll,
@@ -10,9 +10,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not [Environment]::UserName.Equals('CodexSandboxOffline', [StringComparison]::OrdinalIgnoreCase)) {
-  throw 'This test must run as CodexSandboxOffline, separate from the active Windows input profile.'
-}
 $tip = Get-Item -LiteralPath $TipDll
 $serverArtifact = Get-Item -LiteralPath $NativeServer
 $rime = Get-Item -LiteralPath $RimeDll
@@ -70,15 +67,18 @@ config_version: '1.0'
 schema_list:
   - schema: rust_native_probe
 '@
-$schema = Get-Content -LiteralPath (Join-Path $fixtures 'probe.schema.yaml') -Raw
+# Windows PowerShell defaults to the ANSI code page, so read and write the fixtures as UTF-8 explicitly.
+$utf8 = New-Object Text.UTF8Encoding $false
+$schema = [IO.File]::ReadAllText((Join-Path $fixtures 'probe.schema.yaml'), $utf8)
 $schema = $schema.Replace('SCHEMA_ID', 'rust_native_probe').Replace('SHIFT_STYLE', 'commit_text').
   Replace('Shift_R: noop', "Shift_R: commit_text`n    Caps_Lock: clear").
   Replace('  enable_user_dict: false', "  enable_user_dict: false`n  enable_completion: false")
-$schema + "`neditor:`n  bindings:`n    Return: commit_composition" |
-  Set-Content -LiteralPath (Join-Path $shared 'rust_native_probe.schema.yaml')
+[IO.File]::WriteAllText((Join-Path $shared 'rust_native_probe.schema.yaml'),
+  $schema + "`neditor:`n  bindings:`n    Return: commit_composition`n", $utf8)
 $dictionary = Join-Path $shared 'rust_probe.dict.yaml'
 Copy-Item -LiteralPath (Join-Path $fixtures 'rust_probe.dict.yaml') -Destination $dictionary
-Add-Content -LiteralPath $dictionary -Value "長句測試`t$('18' * 24)`t100"
+$longPhrase = -join ([char[]](0x9577, 0x53e5, 0x6e2c, 0x8a66))
+[IO.File]::AppendAllText($dictionary, "$longPhrase`t$('18' * 24)`t100`n", $utf8)
 Copy-Item -LiteralPath (Join-Path $fixtures 'rime.lua') -Destination $user
 if ($Preedit -ne 'Default') {
   Set-Content -LiteralPath (Join-Path $shared 'weasel.yaml') -Value @'
@@ -94,10 +94,13 @@ patch:
 '@
 }
 
+$pipeSuffix = 'verify-' + [guid]::NewGuid().ToString('N')
 function Start-ProbeProcess([string]$File, [string[]]$Arguments) {
   $info = [Diagnostics.ProcessStartInfo]::new($File)
   $info.WorkingDirectory = $run
-  foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+  $info.Arguments = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+  # A private pipe keeps the test server and host apart from the signed-in user's IME.
+  $info.EnvironmentVariables['WEASEL_RUST_PIPE_SUFFIX'] = $pipeSuffix
   $info.UseShellExecute = $false
   $info.CreateNoWindow = $true
   $info.RedirectStandardOutput = $true

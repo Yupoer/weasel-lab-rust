@@ -187,6 +187,33 @@ impl Pipe {
         (unsafe { GetNamedPipeClientProcessId(self.raw(), &mut pid) } != 0) && same_program(pid)
     }
 
+    /// Identifies the connected process for the opt-in connection trace.
+    pub fn describe_client(&self) -> String {
+        let mut pid = 0;
+        if unsafe { GetNamedPipeClientProcessId(self.raw(), &mut pid) } == 0 {
+            return format!("unknown client: {}", io::Error::last_os_error());
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return format!("pid={pid} not inspectable: {}", io::Error::last_os_error());
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let image = image_path(&process).map_or_else(|| "?".into(), |path| path.to_string_lossy().into_owned());
+        let token = match query_token(process.as_raw_handle()) {
+            Ok(token) => token,
+            Err(error) => return format!("pid={pid} image={image} token unreadable: {error}"),
+        };
+        let same_logon = match (
+            authentication_id(&token),
+            query_token(unsafe { GetCurrentProcess() }).ok().as_ref().and_then(authentication_id),
+        ) {
+            (Some(peer), Some(own)) => peer.LowPart == own.LowPart && peer.HighPart == own.HighPart,
+            _ => false,
+        };
+        let integrity = integrity_level(&token).map_or_else(|| "?".into(), |level| format!("{level:#x}"));
+        format!("pid={pid} image={image} same_logon={same_logon} integrity={integrity}")
+    }
+
     fn raw(&self) -> HANDLE {
         self.0.as_raw_handle()
     }
@@ -220,15 +247,9 @@ fn same_program(pid: u32) -> bool {
         return false;
     }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
-    let mut path = [0u16; 32768];
-    let mut length = path.len() as u32;
-    if unsafe {
-        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
-    } == 0
-    {
+    let Some(client_path) = image_path(&process) else {
         return false;
-    }
-    let client_path = OsString::from_wide(&path[..length as usize]);
+    };
     let Ok(server_path) = std::env::current_exe() else {
         return false;
     };
@@ -252,6 +273,18 @@ fn same_program(pid: u32) -> bool {
     if peer_logon.LowPart != own_logon.LowPart || peer_logon.HighPart != own_logon.HighPart {
         return false;
     }
+    integrity_level(&token).is_some_and(|integrity| integrity >= 0x2000)
+}
+
+fn image_path(process: &OwnedHandle) -> Option<OsString> {
+    let mut path = [0u16; 32768];
+    let mut length = path.len() as u32;
+    (unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length) }
+        != 0)
+        .then(|| OsString::from_wide(&path[..length as usize]))
+}
+
+fn integrity_level(token: &OwnedHandle) -> Option<u32> {
     let mut label = [0usize; 24];
     let mut size = 0;
     if unsafe {
@@ -264,15 +297,15 @@ fn same_program(pid: u32) -> bool {
         )
     } == 0
     {
-        return false;
+        return None;
     }
-    let integrity = unsafe {
+    // A mandatory label SID has the integrity level as its sole subauthority.
+    Some(unsafe {
         *GetSidSubAuthority(
             (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid,
             0,
         )
-    };
-    integrity >= 0x2000
+    })
 }
 
 fn authentication_id(token: &OwnedHandle) -> Option<LUID> {
