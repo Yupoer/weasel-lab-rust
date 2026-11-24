@@ -487,6 +487,13 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   std::cout << "left_shift_ascii=verified right_shift_mandarin=verified caps_passthrough_both_modes=verified"
                " shift_caps_did_not_toggle=verified shift_commit_text_once=verified language_bar_mode_text=verified\n";
 
+  // Switching programs can leave the TIP blurred with no refocus notification. A key that reaches
+  // the TIP proves it has focus, so it must compose instead of leaking ASCII.
+  require(direct->sink->OnSetFocus(FALSE), "Notify Rust TIP of a blur whose refocus never arrives");
+  keys.compose();
+  keys.assert_handled(VK_ESCAPE, 0x01, "Escape must cancel the composition typed after the missed refocus");
+  std::cout << "missed_refocus_recovered=verified\n";
+
   require(direct->sink->OnSetFocus(FALSE), "Notify Rust TIP of document blur");
   require(tip->Deactivate(), "Deactivate Rust TIP");
   require(source->UnadviseSink(ui_cookie), "Unadvise candidate observer");
