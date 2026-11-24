@@ -268,6 +268,11 @@ impl Tip_Impl {
             return false.into();
         };
         let target = self.shared.target(context).or_else(|| {
+            // TSF sends keys only to the keyboard TIP of the focused thread, so a key proves focus
+            // even when switching programs left a blur without its refocus notification.
+            if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
+                activation.foreground = true;
+            }
             // A host may notify its context pop before the new top is visible.
             self.refresh_focus(None);
             self.shared.target(context)
@@ -561,11 +566,13 @@ impl ITfKeyEventSink_Impl for Tip_Impl {
 
 impl ITfThreadFocusSink_Impl for Tip_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
+        trace!("thread focus set");
         self.foreground(true);
         Ok(())
     }
 
     fn OnKillThreadFocus(&self) -> Result<()> {
+        trace!("thread focus killed");
         self.foreground(false);
         Ok(())
     }
