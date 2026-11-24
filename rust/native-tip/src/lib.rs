@@ -93,6 +93,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     if unsafe { *clsid } != GUID::from_u128(TIP_CLSID) {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
+    weasel_native_client::trace!("class object requested");
     let factory: IClassFactory = Factory {
         _module: ModuleRef::new(),
     }

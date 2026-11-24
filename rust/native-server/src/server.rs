@@ -327,6 +327,7 @@ fn listen(mut waiting: Pipe, name: &[u16], tx: &Sender<Event>) -> io::Result<()>
         let next = waiting.next(name)?;
         let pipe = std::mem::replace(&mut waiting, next);
         if connected {
+            trace_connection(&format!("peer {peer:?} connected: {}", pipe.describe_client()));
             let tx = tx.clone();
             let peer_thread = thread::Builder::new()
                 .name("rime-peer".into())
@@ -347,6 +348,27 @@ fn listen(mut waiting: Pipe, name: &[u16], tx: &Sender<Event>) -> io::Result<()>
         }
     }
     Ok(())
+}
+
+/// With the same opt-in marker as the TIP trace, record every client that reaches the pipe. A
+/// client that connects here but never types shows a TIP that loaded and then failed.
+fn trace_connection(line: &str) {
+    let Some(logs) = std::env::var_os("LOCALAPPDATA")
+        .map(|root| std::path::PathBuf::from(root).join(r"WeaselRustLab\logs"))
+    else {
+        return;
+    };
+    if logs.join("tip-trace.on").is_file()
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs.join("server-connections.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{} {line}", unsafe {
+            windows_sys::Win32::System::SystemInformation::GetTickCount64()
+        });
+    }
 }
 
 fn serve(peer: Peer, pipe: &Pipe, tx: &Sender<Event>) -> io::Result<()> {

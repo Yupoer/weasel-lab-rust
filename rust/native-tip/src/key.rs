@@ -8,7 +8,7 @@ const ALT: i32 = 1 << 3;
 const SUPER: i32 = 1 << 26;
 const RELEASE: i32 = 1 << 30;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct KeyMessage {
     vkey: u32,
     data: u32,

@@ -1,4 +1,4 @@
-#requires -Version 7.0
+#requires -Version 5.1
 [CmdletBinding(DefaultParameterSetName = 'Compare')]
 param(
   [Parameter(Mandatory, ParameterSetName = 'Compare')]
@@ -54,8 +54,7 @@ try {
 function Invoke-TsfHost([string]$Path, [string]$Mode) {
   $file = Get-Item -LiteralPath $Path
   $info = [Diagnostics.ProcessStartInfo]::new($exe)
-  $info.ArgumentList.Add($file.FullName)
-  $info.ArgumentList.Add($Mode)
+  $info.Arguments = '"' + $file.FullName + '" "' + $Mode + '"'
   $info.UseShellExecute = $false
   $info.CreateNoWindow = $true
   $info.RedirectStandardOutput = $true

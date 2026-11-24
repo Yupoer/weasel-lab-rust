@@ -3,6 +3,9 @@ use crate::candidates::{Panel, Presentation};
 use crate::edit;
 use crate::key::KeyMessage;
 use crate::mode::ModeIndicator;
+use weasel_native_client::trace;
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::UI::WindowsAndMessaging::GetMessageTime;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use weasel_native_client::{Client, RequestError};
@@ -50,10 +53,27 @@ struct Activation {
     indicator: Option<Rc<ModeIndicator>>,
 }
 
+#[derive(Clone)]
+pub(crate) enum Composition {
+    /// Holds the preedit text, so losing it loses the user's composition.
+    Inline(ITfComposition),
+    /// Holds one space while Rime composes in the candidate panel. It only routes commits and
+    /// the caret for IMM32 (CUAS) clients, so the application may end or refuse it freely.
+    Placeholder(ITfComposition),
+}
+
+impl Composition {
+    pub(crate) fn handle(&self) -> &ITfComposition {
+        match self {
+            Self::Inline(handle) | Self::Placeholder(handle) => handle,
+        }
+    }
+}
+
 pub(crate) struct Target {
     pub(crate) context: ITfContext,
     pub(crate) document: ITfDocumentMgr,
-    pub(crate) composition: RefCell<Option<ITfComposition>>,
+    pub(crate) composition: RefCell<Option<Composition>>,
     pub(crate) presentation: RefCell<Option<Rc<Presentation>>>,
     pub(crate) retired: Cell<bool>,
     pub(crate) revision: Cell<u64>,
@@ -90,6 +110,17 @@ impl Tip {
 
 impl Tip_Impl {
     fn activate(&self, manager: &ITfThreadMgr, id: u32, flags: u32) -> Result<()> {
+        let started = std::time::Instant::now();
+        // The age of the last window message shows how long Windows took between the switch
+        // request and calling the TIP, which is time this code cannot spend.
+        let message_age = unsafe { GetTickCount() }.wrapping_sub(unsafe { GetMessageTime() } as u32);
+        trace!("activate flags={flags:#x} last_message_age={message_age}ms");
+        let result = self.activate_inner(manager, id, flags);
+        trace!("activate done in {:?}: {result:?}", started.elapsed());
+        result
+    }
+
+    fn activate_inner(&self, manager: &ITfThreadMgr, id: u32, flags: u32) -> Result<()> {
         ITfTextInputProcessor_Impl::Deactivate(self)?;
         // A server outside this session must not see input on a secure desktop.
         if flags & TF_TMAE_SECUREMODE != 0 {
@@ -225,7 +256,15 @@ impl Tip_Impl {
     }
 
     fn key(&self, context: Ref<ITfContext>, message: KeyMessage, test: bool) -> BOOL {
+        let started = std::time::Instant::now();
+        let eaten = self.key_inner(context, message, test);
+        trace!("key {message:?} test={test} eaten={} in {:?}", eaten.as_bool(), started.elapsed());
+        eaten
+    }
+
+    fn key_inner(&self, context: Ref<ITfContext>, message: KeyMessage, test: bool) -> BOOL {
         let Some(context) = context.as_ref() else {
+            trace!("key without context");
             return false.into();
         };
         let target = self.shared.target(context).or_else(|| {
@@ -234,6 +273,7 @@ impl Tip_Impl {
             self.shared.target(context)
         });
         let Some(target) = target else {
+            trace!("key without a focused target");
             return false.into();
         };
         if let Some((previous, eaten)) = target.last_test.get()
@@ -247,6 +287,7 @@ impl Tip_Impl {
         target.last_test.set(None);
 
         let eaten = if !editable(context) {
+            trace!("key in a read-only context");
             self.shared.abort(&target);
             false
         } else {
@@ -309,6 +350,13 @@ impl Shared {
         }
     }
 
+    pub(crate) fn drop_placeholder(self: &Rc<Self>, target: &Rc<Target>) {
+        let id = self.state.borrow().activation.as_ref().map(|activation| activation.id);
+        if let Some(id) = id {
+            let _ = edit::cancel(self, target, id);
+        }
+    }
+
     pub(crate) fn composition_lost(&self, target: &Target) {
         target.revision.set(target.revision.get().wrapping_add(1));
         target.last_test.set(None);
@@ -353,8 +401,12 @@ impl Shared {
                 }
                 self.apply(target, id, frame)
             }
-            Err(RequestError::Unsent) => false,
-            Err(RequestError::Indeterminate | RequestError::Rejected(_)) => {
+            Err(RequestError::Unsent) => {
+                trace!("request unsent");
+                false
+            }
+            Err(error @ (RequestError::Indeterminate | RequestError::Rejected(_))) => {
+                trace!("request failed: {error:?}");
                 if let Some(activation) = &mut self.state.borrow_mut().activation {
                     activation.client.reset();
                 }
@@ -455,6 +507,7 @@ impl ITfTextInputProcessor_Impl for Tip_Impl {
     }
 
     fn Deactivate(&self) -> Result<()> {
+        trace!("deactivate");
         self.shared.end_target();
         let activation = self.shared.state.borrow_mut().activation.take();
         if let Some(activation) = activation {
@@ -480,6 +533,7 @@ impl ITfTextInputProcessorEx_Impl for Tip_Impl {
 
 impl ITfKeyEventSink_Impl for Tip_Impl {
     fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
+        trace!("key focus foreground={}", foreground.as_bool());
         self.foreground(foreground.as_bool());
         Ok(())
     }
@@ -562,7 +616,11 @@ impl ITfTextEditSink_Impl for Tip_Impl {
         if unsafe { record.ok()?.GetSelectionStatus()? }.as_bool()
             && edit::selection_left_composition(&target, cookie)?
         {
-            self.shared.abort(&target);
+            if matches!(*target.composition.borrow(), Some(Composition::Placeholder(_))) {
+                self.shared.drop_placeholder(&target);
+            } else {
+                self.shared.abort(&target);
+            }
         }
         Ok(())
     }
