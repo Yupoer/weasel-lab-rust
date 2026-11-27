@@ -34,8 +34,7 @@ enum MenuAction {
     UserData,
     Program,
     Logs,
-    Help,
-    Discuss,
+    ToggleAutoUpdate,
     CheckUpdate,
     Redeploy,
     Restart,
@@ -54,8 +53,7 @@ impl MenuAction {
             "--open-user-data" => Self::UserData,
             "--open-program" => Self::Program,
             "--open-logs" => Self::Logs,
-            "--help-page" => Self::Help,
-            "--discuss" => Self::Discuss,
+            weasel_native_protocol::menu::TOGGLE_AUTO_UPDATE => Self::ToggleAutoUpdate,
             "--check-update" => Self::CheckUpdate,
             "--redeploy" => Self::Redeploy,
             "--restart" => Self::Restart,
@@ -71,7 +69,6 @@ impl MenuAction {
         args: impl Iterator<Item = std::ffi::OsString>,
         installed: bool,
     ) -> std::io::Result<()> {
-        use std::ffi::OsStr;
         use std::io;
         use weasel_native_protocol::ControlAction;
         use weasel_rime_engine::settings::SettingsDeployment;
@@ -84,10 +81,22 @@ impl MenuAction {
                         .as_os_str(),
                 );
             }
-            Self::Help => return control::open(OsStr::new("https://rime.im/docs/")),
-            Self::Discuss => return control::open(OsStr::new("https://rime.im/discuss/")),
+            Self::ToggleAutoUpdate => {
+                let marker = weasel_native_protocol::menu::auto_update_disabled_marker()
+                    .ok_or_else(|| io::Error::other("LOCALAPPDATA is required"))?;
+                return if marker.exists() {
+                    std::fs::remove_file(marker)
+                } else {
+                    std::fs::write(marker, b"")
+                };
+            }
             Self::CheckUpdate => {
                 use std::os::windows::process::CommandExt;
+                // A manual check runs even while sign-in auto-update is off; auto-update.ps1 consumes this.
+                let marker = weasel_native_protocol::menu::auto_update_disabled_marker()
+                    .ok_or_else(|| io::Error::other("LOCALAPPDATA is required"))?
+                    .with_file_name("check-update-requested");
+                std::fs::write(marker, b"")?;
                 let schtasks = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_default())
                     .join(r"System32\schtasks.exe");
                 let started = std::process::Command::new(schtasks)
@@ -168,7 +177,7 @@ impl MenuAction {
             }
             Self::CompileSelection => staged_settings::compile(&config),
             Self::Exit => control::stop(&config),
-            Self::Program | Self::Help | Self::Discuss | Self::CheckUpdate => unreachable!(),
+            Self::Program | Self::ToggleAutoUpdate | Self::CheckUpdate => unreachable!(),
         }
     }
 }
