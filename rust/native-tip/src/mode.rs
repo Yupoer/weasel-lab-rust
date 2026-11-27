@@ -5,7 +5,7 @@ use std::os::windows::{ffi::OsStringExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::{ptr, rc::Rc};
-use weasel_native_protocol::menu::{MENU, MenuEntry, RESIDENT_TRAY_CLASS, SHOW_TRAY_MENU};
+use weasel_native_protocol::menu::{MENU, RESIDENT_TRAY_CLASS, SHOW_TRAY_MENU};
 use weasel_native_protocol::{PROFILE_NAME, TIP_CLSID};
 use windows::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, E_POINTER, HMODULE, LPARAM, POINT, RECT, WPARAM,
