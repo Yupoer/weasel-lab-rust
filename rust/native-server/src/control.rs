@@ -173,6 +173,11 @@ pub(crate) fn installed_logs() -> io::Result<std::path::PathBuf> {
     Ok(installed_root()?.with_file_name("logs"))
 }
 
+/// Present while sign-in auto-update is turned off; installer\auto-update.ps1 reads the same path.
+pub(crate) fn auto_update_disabled_marker() -> io::Result<std::path::PathBuf> {
+    Ok(installed_root()?.with_file_name("auto-update-disabled"))
+}
+
 pub(crate) fn info(text: &str) {
     crate::tray::notify(text, false);
 }

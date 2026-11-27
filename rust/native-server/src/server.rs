@@ -4,6 +4,7 @@ use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use weasel_native_protocol::{
     Candidate, Composition, ControlAction, ControlResult, DictionaryAction, Frame, MAX_MESSAGE,
@@ -175,6 +176,28 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
 
     let mut sessions = HashMap::new();
     let mut pending_settings = None;
+    // `_` keeps the engine's lifetime; a `'_` here would ask for any lifetime instead.
+    let redeploy = |sessions: &mut HashMap<Peer, _>,
+                    frontend: &mut Option<_>,
+                    colors: &mut PanelColors| {
+        close_engine_sessions(sessions);
+        drop(frontend.take());
+        let result = (|| {
+            stabilize_shared_config_times(&config.shared)?;
+            engine.redeploy()?;
+            deploy_appearance(&engine, &config)
+        })();
+        *frontend = read_frontend();
+        *colors = frontend
+            .as_mut()
+            .map_or_else(PanelColors::default, frontend::palette);
+        result
+    };
+    let mut health = Health::default();
+    if !schema_loaded(&engine) {
+        let result = redeploy(&mut sessions, &mut frontend, &mut colors);
+        health.record("輸入法啟動時沒有載入輸入方案", result);
+    }
     for event in rx {
         match event {
             Event::Request(
@@ -215,19 +238,8 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                             pid: std::process::id(),
                         }),
                         ControlAction::Redeploy => {
-                            close_engine_sessions(&mut sessions);
-                            drop(frontend.take());
-                            let result = (|| {
-                                stabilize_shared_config_times(&config.shared)?;
-                                engine.redeploy()?;
-                                deploy_appearance(&engine, &config)?;
-                                Ok(ControlResult::Done)
-                            })();
-                            frontend = read_frontend();
-                            colors = frontend
-                                .as_mut()
-                                .map_or_else(PanelColors::default, frontend::palette);
-                            result
+                            redeploy(&mut sessions, &mut frontend, &mut colors)
+                                .map(|()| ControlResult::Done)
                         }
                         ControlAction::Sync => {
                             close_engine_sessions(&mut sessions);
@@ -253,6 +265,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                 }
             }
             Event::Request(peer, request, reply) => {
+                let letter = matches!(request, Request::Key { keysym, modifiers: 0 } if (0x61..=0x7a).contains(&keysym));
                 let reply_value = match handle(
                     &engine,
                     frontend.as_mut(),
@@ -263,7 +276,21 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                     Ok(frame) => Reply::Input(frame),
                     Err(error) => Reply::Error(error.to_string()),
                 };
+                let lost = match &reply_value {
+                    Reply::Input(frame) => {
+                        !frame.ascii_mode
+                            && !frame.handled
+                            && frame.composition.is_none()
+                            && frame.commit.is_none()
+                    }
+                    _ => true,
+                };
                 let _ = reply.send(reply_value);
+                // The key has been answered; a repair only delays the keys after it.
+                if letter && health.observe(lost) {
+                    let result = redeploy(&mut sessions, &mut frontend, &mut colors);
+                    health.record("偵測到無法輸入中文", result);
+                }
             }
             Event::Disconnected(peer) => {
                 sessions.remove(&peer);
@@ -310,6 +337,72 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Watches for the "only English comes out" failure: in Chinese mode, plain lowercase letters that
+/// librime neither handles, composes, nor commits. Every input schema takes those keys.
+#[derive(Default)]
+struct Health {
+    misses: u32,
+    repaired: Option<Instant>,
+    gave_up: bool,
+}
+
+impl Health {
+    const MISSES: u32 = 5;
+    const RETRY: Duration = Duration::from_secs(30 * 60);
+
+    /// Counts one letter key. True once the failure is clear and an automatic repair is allowed.
+    fn observe(&mut self, lost: bool) -> bool {
+        self.misses = if lost { self.misses + 1 } else { 0 };
+        if self.misses < Self::MISSES {
+            return false;
+        }
+        self.misses = 0;
+        if self.repaired.is_some_and(|at| at.elapsed() < Self::RETRY) {
+            // Redeploying again would only repeat the same result; tell the user once instead.
+            if !self.gave_up {
+                self.gave_up = true;
+                notify(
+                    "自動重新部署後仍無法輸入中文。請重新啟動輸入法服務，或到「輸入法設定」的「維護」開啟 Log 資料夾查看原因。".into(),
+                    true,
+                );
+            }
+            return false;
+        }
+        true
+    }
+
+    fn record(&mut self, reason: &str, result: io::Result<()>) {
+        self.repaired = Some(Instant::now());
+        self.gave_up = false;
+        match result {
+            Ok(()) => {
+                println!("Automatic redeploy: {reason}");
+                notify(format!("{reason}，已自動重新部署。"), false);
+            }
+            Err(error) => {
+                eprintln!("Automatic redeploy failed ({reason}): {error}");
+                notify(format!("{reason}，自動重新部署失敗：{error}"), true);
+            }
+        }
+    }
+}
+
+fn notify(text: String, error: bool) {
+    // Without a resident tray icon the banner waits for Windows; keep that off the engine thread.
+    thread::spawn(move || crate::tray::notify(&text, error));
+}
+
+/// librime falls back to its built-in ".default" schema, or none, when no schema is deployed.
+fn schema_loaded(engine: &Engine) -> bool {
+    let Ok(session) = engine.create_session() else {
+        return false;
+    };
+    let mut buffer = [0; 128];
+    session
+        .schema_id(&mut buffer)
+        .is_some_and(|id| !id.is_empty() && !id.to_bytes().starts_with(b"."))
 }
 
 fn deploy_appearance(engine: &Engine, config: &Config) -> io::Result<()> {
@@ -505,4 +598,23 @@ fn disarm(session: &mut Session<'_>) {
         keysym: 0,
         modifiers: KeyEvent::SHIFT | KeyEvent::CONTROL | KeyEvent::RELEASE,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Health;
+
+    #[test]
+    fn repairs_only_after_consecutive_lost_letters() {
+        let mut health = Health::default();
+        for _ in 1..Health::MISSES {
+            assert!(!health.observe(true));
+        }
+        // A letter that reaches Chinese input means the engine works; start counting again.
+        assert!(!health.observe(false));
+        for _ in 1..Health::MISSES {
+            assert!(!health.observe(true));
+        }
+        assert!(health.observe(true));
+    }
 }
