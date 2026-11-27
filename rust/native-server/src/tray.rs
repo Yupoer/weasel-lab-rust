@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use weasel_native_protocol::{
     PROFILE_NAME,
-    menu::{MENU, MenuEntry, RESIDENT_TRAY_CLASS, SHOW_TRAY_MENU},
+    menu::{MENU, RESIDENT_TRAY_CLASS, SHOW_TRAY_MENU},
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
