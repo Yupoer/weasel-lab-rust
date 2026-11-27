@@ -131,7 +131,7 @@ unsafe extern "system" fn dialog_proc(
 fn list(config: &data::Config) -> io::Result<Vec<String>> {
     match control::call(config, ControlAction::Dictionary(DictionaryAction::List))? {
         ControlResult::DictionaryNames(names) => Ok(names),
-        _ => Err(io::Error::other("未收到用戶詞典列表")),
+        _ => Err(io::Error::other("未收到使用者詞庫清單")),
     }
 }
 
@@ -149,7 +149,7 @@ fn populate(hwnd: HWND, names: &[String]) -> io::Result<()> {
             )
         } < 0
         {
-            return Err(io::Error::other("無法顯示用戶詞典列表"));
+            return Err(io::Error::other("無法顯示使用者詞庫清單"));
         }
     }
     update_buttons(hwnd);
@@ -164,7 +164,7 @@ fn update_buttons(hwnd: HWND) {
 }
 
 fn selection(hwnd: HWND) -> io::Result<String> {
-    let missing = || invalid("請先在左側選擇用戶詞典");
+    let missing = || invalid("請先在左側選擇使用者詞庫");
     let index = unsafe { SendDlgItemMessageW(hwnd, DICTIONARY_LIST, LB_GETCURSEL, 0, 0) };
     let index = usize::try_from(index).map_err(|_| missing())?;
     let size = unsafe { SendDlgItemMessageW(hwnd, DICTIONARY_LIST, LB_GETTEXTLEN, index, 0) };
@@ -189,7 +189,7 @@ fn handle_action(hwnd: HWND, config: &data::Config, id: i32) -> io::Result<()> {
         BACKUP => {
             let dictionary = selection(hwnd)?;
             let ControlResult::File(path) = call(DictionaryAction::Backup { dictionary })? else {
-                return Err(io::Error::other("未收到已輸出的快照路徑"));
+                return Err(io::Error::other("未收到已匯出的快照路徑"));
             };
             reveal(Path::new(&path))?;
         }
@@ -201,9 +201,9 @@ fn handle_action(hwnd: HWND, config: &data::Config, id: i32) -> io::Result<()> {
                 call(DictionaryAction::Restore { path })?,
                 ControlResult::Done
             ) {
-                return Err(io::Error::other("未確認快照合入結果"));
+                return Err(io::Error::other("未確認快照匯入結果"));
             }
-            alert(hwnd, "已合入詞典快照。", MB_ICONINFORMATION);
+            alert(hwnd, "已匯入詞庫快照。", MB_ICONINFORMATION);
             populate(hwnd, &list(config)?)?;
         }
         EXPORT | IMPORT => {
@@ -218,11 +218,11 @@ fn handle_action(hwnd: HWND, config: &data::Config, id: i32) -> io::Result<()> {
                     path: path.clone(),
                 })?
                 else {
-                    return Err(io::Error::other("未收到導出的詞條數量"));
+                    return Err(io::Error::other("未收到匯出的詞條數量"));
                 };
                 alert(
                     hwnd,
-                    &format!("已導出 {count} 筆詞條。"),
+                    &format!("已匯出 {count} 筆詞條。"),
                     MB_ICONINFORMATION,
                 );
                 reveal(Path::new(&path))?;
@@ -230,11 +230,11 @@ fn handle_action(hwnd: HWND, config: &data::Config, id: i32) -> io::Result<()> {
                 let ControlResult::Entries(count) =
                     call(DictionaryAction::Import { dictionary, path })?
                 else {
-                    return Err(io::Error::other("未收到導入的詞條數量"));
+                    return Err(io::Error::other("未收到匯入的詞條數量"));
                 };
                 alert(
                     hwnd,
-                    &format!("已導入 {count} 筆詞條。"),
+                    &format!("已匯入 {count} 筆詞條。"),
                     MB_ICONINFORMATION,
                 );
             }
@@ -247,18 +247,18 @@ fn handle_action(hwnd: HWND, config: &data::Config, id: i32) -> io::Result<()> {
 fn choose_file(hwnd: HWND, id: i32, suggested: &str) -> io::Result<Option<String>> {
     let (title, filter, extension) = match id {
         EXPORT => (
-            w!("導出文本碼表"),
-            w!("文本碼表 (*.txt;*.tsv)\0*.txt;*.tsv\0"),
+            w!("匯出文字碼表"),
+            w!("文字碼表 (*.txt;*.tsv)\0*.txt;*.tsv\0"),
             w!("txt"),
         ),
         IMPORT => (
-            w!("導入文本碼表"),
-            w!("文本碼表 (*.txt;*.tsv)\0*.txt;*.tsv\0"),
+            w!("匯入文字碼表"),
+            w!("文字碼表 (*.txt;*.tsv)\0*.txt;*.tsv\0"),
             w!("txt"),
         ),
         RESTORE => (
-            w!("合入詞典快照"),
-            w!("Rime 用戶詞典快照 (*.userdb.txt)\0*.userdb.txt\0"),
+            w!("匯入詞庫快照"),
+            w!("Rime 使用者詞庫快照 (*.userdb.txt)\0*.userdb.txt\0"),
             std::ptr::null(),
         ),
         _ => unreachable!(),
@@ -323,7 +323,7 @@ fn alert(hwnd: HWND, message: &str, icon: u32) {
 fn reveal(file: &Path) -> io::Result<()> {
     control::open(
         file.parent()
-            .ok_or_else(|| invalid("找不到詞典檔案所在的資料夾"))?
+            .ok_or_else(|| invalid("找不到詞庫檔案所在的資料夾"))?
             .as_os_str(),
     )
 }

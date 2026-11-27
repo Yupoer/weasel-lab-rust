@@ -205,9 +205,13 @@ impl ITfLangBarItemButton_Impl for Button_Impl {
     fn InitMenu(&self, menu: Ref<ITfMenu>) -> Result<()> {
         let menu = menu.ok()?;
         for entry in MENU.iter() {
-            let (id, flags, label) = match entry {
-                MenuEntry::Command { id, text, .. } => (*id, 0, text.encode_utf16().collect()),
-                MenuEntry::Separator => (0, TF_LBMENUF_SEPARATOR, Vec::new()),
+            let (id, flags, label) = match entry.item() {
+                Some((id, text, _, checked)) => (
+                    id,
+                    if checked { TF_LBMENUF_CHECKED } else { 0 },
+                    text.encode_utf16().collect(),
+                ),
+                None => (0, TF_LBMENUF_SEPARATOR, Vec::new()),
             };
             unsafe {
                 menu.AddMenuItem(
@@ -226,10 +230,8 @@ impl ITfLangBarItemButton_Impl for Button_Impl {
     fn OnMenuSelect(&self, id: u32) -> Result<()> {
         let argument = MENU
             .iter()
-            .find_map(|entry| match entry {
-                MenuEntry::Command {
-                    id: item, argument, ..
-                } if *item == id => Some(*argument),
+            .find_map(|entry| match entry.item() {
+                Some((item, _, argument, _)) if item == id => Some(argument),
                 _ => None,
             })
             .ok_or(E_INVALIDARG)?;
