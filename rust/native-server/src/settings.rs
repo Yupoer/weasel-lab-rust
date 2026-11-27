@@ -1,26 +1,37 @@
 mod preview;
 
+use std::os::windows::process::CommandExt;
 use std::{io, ptr};
 
 use weasel_native_protocol::PanelColors;
 use weasel_rime_engine::settings::{Settings, SettingsDeployment};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    COLOR_3DLIGHT, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FW_SEMIBOLD, FillRect, FillRgn, FrameRgn,
+    GetStockObject, GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect, MapWindowPoints, SetBkMode, SetTextColor,
+    SetWindowRgn, TRANSPARENT, WHITE_BRUSH,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, CheckDlgButton, DRAWITEMSTRUCT, ICC_LISTVIEW_CLASSES,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, IsDlgButtonChecked, LVCF_TEXT, LVCF_WIDTH,
     LVCOLUMNW, LVIF_TEXT, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETITEMSTATE,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMSTATE, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT, NMHDR, NMLISTVIEW,
+    LVM_SETITEMSTATE, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT, MEASUREITEMSTRUCT,
+    NMHDR, NMLISTVIEW, ODS_FOCUS, ODS_SELECTED, ILC_COLOR32, ImageList_Create, LVM_SETIMAGELIST,
+    LVS_EX_DOUBLEBUFFER, LVSIL_SMALL, SetWindowTheme,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, DLGPROC, DialogBoxParamW, EndDialog, GWLP_USERDATA, GetClientRect, GetDlgItem,
-    GetWindowLongPtrW, IDCANCEL, IDOK, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW, SendDlgItemMessageW, SendMessageW,
-    SetDlgItemTextW, SetWindowLongPtrW, WM_CLOSE, WM_COMMAND, WM_DRAWITEM, WM_GETMINMAXINFO,
-    WM_INITDIALOG, WM_NOTIFY, WM_SIZE,
+    BN_CLICKED, CreateDialogParamW, GetDlgCtrlID, DLGPROC, DialogBoxParamW, EndDialog, GWLP_USERDATA,
+    GetClientRect, GetDlgItem, GetWindowLongPtrW, GetWindowRect, HWND_TOP, IDCANCEL, IDOK,
+    LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, MB_ICONWARNING, MB_OK, MessageBoxW,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORDLG, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETMINMAXINFO,
+    WM_INITDIALOG, WM_MEASUREITEM, WM_NOTIFY, WM_SETFONT, WM_SIZE,
 };
 use windows_sys::core::w;
 
@@ -30,19 +41,58 @@ use crate::layout::{
     Layout, Rule,
 };
 
+const HOST: usize = 200;
 const SWITCHER: usize = 129;
 const APPEARANCE: usize = 130;
+const MAINTENANCE: usize = 201;
+const NAVIGATION: i32 = 2000;
+const TITLE: i32 = 2001;
+const PAGE_AREA: i32 = 2002;
 const SCHEMAS: i32 = 1000;
 const SCHEMA_DESCRIPTION: i32 = 1001;
-const GET_SCHEMATA: i32 = 1002;
 const HOTKEYS: i32 = 1003;
 const COLOR_SCHEME: i32 = 1004;
-const SELECT_FONT: i32 = 1005;
 const PREVIEW: i32 = 1006;
 const HOTKEY_HELP: i32 = 4100;
 const INLINE_PREEDIT: i32 = 4103;
 const PREVIEW_HINT: i32 = 4104;
+const AUTO_UPDATE: i32 = 2106;
+/// Hairline dividers drawn as 1-unit-high statics filled with the separator color.
+const DIVIDERS: std::ops::RangeInclusive<i32> = 2401..=2405;
+/// Descriptions and hints shown in the secondary text color.
+const SECONDARY_TEXT: [i32; 8] = [
+    2301,
+    2302,
+    2303,
+    2304,
+    2310,
+    SCHEMA_DESCRIPTION,
+    HOTKEYS,
+    PREVIEW_HINT,
+];
+const MAINTENANCE_BUTTONS: [i32; 7] = [2101, 2102, 2103, 2104, 2105, 2107, 2108];
 const CHECKED_IMAGE: u32 = 2 << 12;
+const PAGE_NAMES: [&str; 3] = ["輸入方案", "外觀", "維護"];
+
+// Windows 11 Settings colors: a light gray window behind white page cards.
+const BACKGROUND: COLORREF = 0x00F3F3F3;
+const NAV_SELECTED: COLORREF = 0x00E9E9E9;
+const TEXT: COLORREF = 0x001A1A1A; // 17.4:1 on white
+const SECONDARY: COLORREF = 0x005F5F5F; // 6.4:1 on white, 5.8:1 on the window gray
+// COLORREF is 0x00BBGGRR: Windows 11's default accent #005FB8, and #004C93 while pressed.
+const ACCENT: COLORREF = 0x00B85F00; // white text on it: 6.2:1
+const ACCENT_PRESSED: COLORREF = 0x00934C00;
+
+/// Maintenance buttons run the same commands as the tray did, each in its own process.
+const MAINTENANCE_ACTIONS: [(i32, &str); 7] = [
+    (2101, "--open-user-data"),
+    (2102, "--open-program"),
+    (2103, "--open-logs"),
+    (2104, "--sync"),
+    (2105, "--dictionary"),
+    (2107, "--check-update"),
+    (2108, "--redeploy"),
+];
 
 pub(crate) fn run(
     config: &Config,
@@ -59,51 +109,525 @@ pub(crate) fn run(
         ));
     }
 
-    let mut switcher = Switcher {
-        settings: &settings,
+    let mut host = Host {
+        switcher: Switcher {
+            settings: &settings,
+            layout: None,
+            selection: None,
+            error: None,
+        },
+        appearance: Appearance {
+            settings: &settings,
+            layout: None,
+            colors: PanelColors::default(),
+            selection: None,
+            inline_selection: None,
+            inline_touched: false,
+            error: None,
+        },
+        maintenance: None,
+        pages: [ptr::null_mut(); 3],
         layout: None,
-        selection: None,
+        background: unsafe { CreateSolidBrush(BACKGROUND) },
+        fonts: Vec::new(),
+        auto_update: None,
         error: None,
     };
-    modal(SWITCHER, Some(switcher_proc), &mut switcher)?;
-    if let Some(error) = switcher.error {
-        return Err(error);
-    }
-    let Some(schemas) = switcher.selection else {
-        return Ok(());
-    };
-
-    let mut style = Appearance {
-        settings: &settings,
-        layout: None,
-        colors: PanelColors::default(),
-        selection: None,
-        inline_selection: None,
-        inline_touched: false,
-        error: None,
-    };
-    modal(APPEARANCE, Some(appearance_proc), &mut style)?;
-    if let Some(error) = style.error {
-        return Err(error);
-    }
-    settings.apply(&schemas, style.selection, style.inline_selection, redeploy)
-}
-
-fn modal<T>(resource: usize, procedure: DLGPROC, state: &mut T) -> io::Result<()> {
-    // DialogBox owns the UI until it returns; the caller's state remains live on the stack.
     let result = unsafe {
         DialogBoxParamW(
             GetModuleHandleW(ptr::null()),
-            resource as *const u16,
+            HOST as *const u16,
             ptr::null_mut(),
-            procedure,
-            (state as *mut T) as LPARAM,
+            Some(host_proc),
+            (&mut host as *mut Host<'_>) as LPARAM,
         )
     };
     if result == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    if let Some(error) = host.error.take() {
+        return Err(error);
+    }
+    if let Some(enabled) = host.auto_update {
+        set_auto_update(enabled)?;
+    }
+    let Some(schemas) = host.switcher.selection.take() else {
+        return Ok(());
+    };
+    settings.apply(
+        &schemas,
+        host.appearance.selection,
+        host.appearance.inline_selection,
+        redeploy,
+    )
+}
+
+fn set_auto_update(enabled: bool) -> io::Result<()> {
+    let marker = crate::control::auto_update_disabled_marker()?;
+    match (enabled, marker.exists()) {
+        (true, true) => std::fs::remove_file(marker),
+        (false, false) => std::fs::write(marker, b""),
+        _ => Ok(()),
+    }
+}
+
+/// Scales 96-DPI pixels to the window's DPI.
+fn px(hwnd: HWND, pixels: i32) -> i32 {
+    pixels * unsafe { GetDpiForWindow(hwnd) } as i32 / 96
+}
+
+/// Keeps every divider on a page one pixel tall after the layout has stretched it.
+fn thin_dividers(page: HWND) {
+    for id in DIVIDERS {
+        let divider = unsafe { GetDlgItem(page, id) };
+        let mut rect = RECT::default();
+        if divider.is_null() || unsafe { GetWindowRect(divider, &mut rect) } == 0 {
+            continue;
+        }
+        unsafe {
+            SetWindowPos(
+                divider,
+                ptr::null_mut(),
+                0,
+                0,
+                rect.right - rect.left,
+                1,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+/// Pages and their controls paint on the white card; dividers and secondary text by control id.
+fn card(hdc: WPARAM, control: LPARAM) -> isize {
+    let id = unsafe { GetDlgCtrlID(control as HWND) };
+    unsafe {
+        if DIVIDERS.contains(&id) {
+            return GetSysColorBrush(COLOR_3DLIGHT) as isize;
+        }
+        SetBkMode(hdc as HDC, TRANSPARENT as _);
+        SetTextColor(
+            hdc as HDC,
+            if SECONDARY_TEXT.contains(&id) { SECONDARY } else { TEXT },
+        );
+        GetStockObject(WHITE_BRUSH) as isize
+    }
+}
+
+struct Host<'a> {
+    switcher: Switcher<'a>,
+    appearance: Appearance<'a>,
+    maintenance: Option<Layout>,
+    pages: [HWND; 3],
+    layout: Option<Layout>,
+    background: HBRUSH,
+    fonts: Vec<HFONT>,
+    auto_update: Option<bool>,
+    error: Option<io::Error>,
+}
+
+impl Drop for Host<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.background as _);
+            for &font in &self.fonts {
+                DeleteObject(font as _);
+            }
+        }
+    }
+}
+
+impl Host<'_> {
+    fn font(&mut self, hwnd: HWND, points: i32) -> HFONT {
+        let height = -(points * unsafe { GetDpiForWindow(hwnd) } as i32 / 72);
+        let font = unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD as _,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                5, // CLEARTYPE_QUALITY
+                0,
+                w!("Microsoft JhengHei UI"),
+            )
+        };
+        self.fonts.push(font);
+        font
+    }
+
+    fn open_pages(&mut self, hwnd: HWND) -> io::Result<()> {
+        let navigation = unsafe { GetDlgItem(hwnd, NAVIGATION) };
+        for name in PAGE_NAMES {
+            let text = wide(name);
+            if unsafe { SendMessageW(navigation, LB_ADDSTRING, 0, text.as_ptr() as LPARAM) } < 0 {
+                return Err(io::Error::other("could not add a settings page"));
+            }
+        }
+        let title = self.font(hwnd, 20);
+        unsafe { SendDlgItemMessageW(hwnd, TITLE, WM_SETFONT, title as WPARAM, 0) };
+
+        let pages: [(usize, DLGPROC, LPARAM); 3] = [
+            (
+                SWITCHER,
+                Some(switcher_proc),
+                (&mut self.switcher as *mut Switcher<'_>) as LPARAM,
+            ),
+            (
+                APPEARANCE,
+                Some(appearance_proc),
+                (&mut self.appearance as *mut Appearance<'_>) as LPARAM,
+            ),
+            (
+                MAINTENANCE,
+                Some(maintenance_proc),
+                (&mut self.maintenance as *mut Option<Layout>) as LPARAM,
+            ),
+        ];
+        for (index, (resource, procedure, state)) in pages.into_iter().enumerate() {
+            let page = unsafe {
+                CreateDialogParamW(
+                    GetModuleHandleW(ptr::null()),
+                    resource as *const u16,
+                    hwnd,
+                    procedure,
+                    state,
+                )
+            };
+            if page.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            self.pages[index] = page;
+        }
+        if let Some(error) = self
+            .switcher
+            .error
+            .take()
+            .or_else(|| self.appearance.error.take())
+        {
+            return Err(error);
+        }
+        self.place_pages(hwnd);
+        self.show(hwnd, 0);
+        Ok(())
+    }
+
+    /// Fits every page, as a rounded card, into the area that control 2002 marks.
+    fn place_pages(&self, hwnd: HWND) {
+        let mut area = RECT::default();
+        unsafe {
+            GetWindowRect(GetDlgItem(hwnd, PAGE_AREA), &mut area);
+            MapWindowPoints(
+                ptr::null_mut(),
+                hwnd,
+                ptr::from_mut(&mut area).cast::<POINT>(),
+                2,
+            );
+        }
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        let radius = px(hwnd, 16);
+        for &page in &self.pages {
+            unsafe {
+                SetWindowPos(page, HWND_TOP, area.left, area.top, width, height, SWP_NOACTIVATE);
+                // The window owns the region after this call.
+                SetWindowRgn(page, CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius), 1);
+            }
+            // A page placed at its own size gets no WM_SIZE, so thin its dividers here too.
+            thin_dividers(page);
+        }
+    }
+
+    fn show(&self, hwnd: HWND, selected: usize) {
+        for (index, &page) in self.pages.iter().enumerate() {
+            unsafe { ShowWindow(page, if index == selected { SW_SHOW } else { SW_HIDE }) };
+        }
+        let title = wide(PAGE_NAMES[selected]);
+        unsafe {
+            SendDlgItemMessageW(hwnd, NAVIGATION, LB_SETCURSEL, selected, 0);
+            SetDlgItemTextW(hwnd, TITLE, title.as_ptr());
+        }
+    }
+
+    /// Reads every page. False keeps the window open, after telling the user why.
+    fn accept(&mut self, hwnd: HWND) -> bool {
+        let list = unsafe { GetDlgItem(self.pages[0], SCHEMAS) };
+        let selected: Vec<_> = (0..self.switcher.settings.schemas.len())
+            .map(|index| unsafe {
+                SendMessageW(list, LVM_GETITEMSTATE, index, LVIS_STATEIMAGEMASK as LPARAM)
+                    == CHECKED_IMAGE as isize
+            })
+            .collect();
+        if !selected.is_empty() && !selected.iter().any(|&on| on) {
+            self.show(hwnd, 0);
+            unsafe {
+                MessageBoxW(
+                    hwnd,
+                    w!("請至少選擇一個輸入方案。"),
+                    w!("小狼毫 Rust"),
+                    MB_OK | MB_ICONWARNING,
+                )
+            };
+            return false;
+        }
+        self.switcher.selection = Some(selected);
+        let appearance = self.pages[1];
+        self.appearance.selection = self.appearance.current(appearance);
+        if self.appearance.inline_touched {
+            self.appearance.inline_selection =
+                Some(unsafe { IsDlgButtonChecked(appearance, INLINE_PREEDIT) } == BST_CHECKED);
+        }
+        self.auto_update =
+            Some(unsafe { IsDlgButtonChecked(self.pages[2], AUTO_UPDATE) } == BST_CHECKED);
+        true
+    }
+}
+
+/// Draws one row of a single-choice list (the navigation, the color schemes): the selected row
+/// gets a rounded highlight and an accent bar, the same in both lists.
+fn draw_choice(hwnd: HWND, item: &DRAWITEMSTRUCT, background: HBRUSH, name: &str) {
+    let hdc = item.hDC;
+    let mut rect = item.rcItem;
+    unsafe { FillRect(hdc, &rect, background) };
+    if item.itemState & ODS_SELECTED != 0 {
+        let inset = px(hwnd, 2);
+        let radius = px(hwnd, 8);
+        unsafe {
+            let shape = CreateRoundRectRgn(
+                rect.left + inset,
+                rect.top + inset,
+                rect.right - inset + 1,
+                rect.bottom - inset + 1,
+                radius,
+                radius,
+            );
+            let fill = CreateSolidBrush(NAV_SELECTED);
+            FillRgn(hdc, shape, fill);
+            DeleteObject(fill as _);
+            DeleteObject(shape as _);
+            let bar_height = px(hwnd, 16);
+            let top = rect.top + (rect.bottom - rect.top - bar_height) / 2;
+            let bar = RECT {
+                left: rect.left + inset,
+                top,
+                right: rect.left + inset + px(hwnd, 3),
+                bottom: top + bar_height,
+            };
+            let accent = CreateSolidBrush(ACCENT);
+            FillRect(hdc, &bar, accent);
+            DeleteObject(accent as _);
+        }
+    }
+    rect.left += px(hwnd, 16);
+    let text = wide(name);
+    unsafe {
+        SetBkMode(hdc, TRANSPARENT as _);
+        SetTextColor(hdc, TEXT);
+        DrawTextW(hdc, text.as_ptr(), -1, &mut rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+unsafe extern "system" fn host_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> isize {
+    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Host<'_>).as_mut() };
+    match message {
+        WM_INITDIALOG => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam) };
+            let state = unsafe { &mut *(lparam as *mut Host<'_>) };
+            let rules = [
+                Rule::new(NAVIGATION, [Start, Start], [Start, End]),
+                Rule::new(TITLE, [Start, End], [Start, Start]),
+                Rule::new(PAGE_AREA, [Start, End], [Start, End]),
+                Rule::new(IDOK, [End, End], [End, End]),
+                Rule::new(IDCANCEL, [End, End], [End, End]),
+            ];
+            if let Err(error) = Layout::capture(hwnd, &rules).and_then(|layout| {
+                state.layout = Some(layout);
+                state.open_pages(hwnd)
+            }) {
+                state.error = Some(error);
+                unsafe { EndDialog(hwnd, IDCANCEL as isize) };
+            }
+        }
+        // Sent before WM_INITDIALOG, so it only uses the window's DPI.
+        WM_MEASUREITEM if wparam == NAVIGATION as WPARAM => {
+            let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+            item.itemHeight = px(hwnd, 36) as u32;
+        }
+        WM_DRAWITEM if wparam == IDOK as WPARAM => {
+            draw_primary(hwnd, unsafe { &*(lparam as *const DRAWITEMSTRUCT) });
+        }
+        WM_DRAWITEM if wparam == NAVIGATION as WPARAM => {
+            let Some(state) = state else {
+                return 0;
+            };
+            let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+            if let Some(name) = PAGE_NAMES.get(item.itemID as usize) {
+                draw_choice(hwnd, item, state.background, name);
+            }
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
+            let Some(state) = state else {
+                return 0;
+            };
+            unsafe {
+                SetBkMode(wparam as HDC, TRANSPARENT as _);
+                SetTextColor(wparam as HDC, TEXT);
+            }
+            return state.background as isize;
+        }
+        WM_SIZE | WM_GETMINMAXINFO => {
+            let Some(state) = state else {
+                return 0;
+            };
+            let handled = state
+                .layout
+                .as_ref()
+                .is_some_and(|layout| unsafe { layout.handle(hwnd, message, lparam) });
+            if message == WM_SIZE && !state.pages[0].is_null() {
+                state.place_pages(hwnd);
+            }
+            return isize::from(handled);
+        }
+        WM_CLOSE => {
+            unsafe { EndDialog(hwnd, IDCANCEL as isize) };
+        }
+        WM_COMMAND => match (wparam & 0xffff) as i32 {
+            IDCANCEL => {
+                unsafe { EndDialog(hwnd, IDCANCEL as isize) };
+            }
+            IDOK => {
+                if state.is_some_and(|state| state.accept(hwnd)) {
+                    unsafe { EndDialog(hwnd, IDOK as isize) };
+                }
+            }
+            NAVIGATION if (wparam >> 16) as u32 == LBN_SELCHANGE => {
+                let selected =
+                    unsafe { SendDlgItemMessageW(hwnd, NAVIGATION, LB_GETCURSEL, 0, 0) };
+                if let (Some(state), Ok(selected)) = (state, usize::try_from(selected)) {
+                    state.show(hwnd, selected.min(PAGE_NAMES.len() - 1));
+                }
+            }
+            _ => return 0,
+        },
+        _ => return 0,
+    }
+    1
+}
+
+/// Draws 確定 as the Windows 11 accent button: white text on the accent color.
+fn draw_primary(hwnd: HWND, item: &DRAWITEMSTRUCT) {
+    let hdc = item.hDC;
+    let mut rect = item.rcItem;
+    let radius = px(hwnd, 8);
+    let fill = if item.itemState & ODS_SELECTED != 0 {
+        ACCENT_PRESSED
+    } else {
+        ACCENT
+    };
+    unsafe {
+        let background = CreateSolidBrush(BACKGROUND);
+        FillRect(hdc, &rect, background);
+        DeleteObject(background as _);
+        let shape = CreateRoundRectRgn(
+            rect.left,
+            rect.top,
+            rect.right + 1,
+            rect.bottom + 1,
+            radius,
+            radius,
+        );
+        let brush = CreateSolidBrush(fill);
+        FillRgn(hdc, shape, brush);
+        if item.itemState & ODS_FOCUS != 0 {
+            // Keyboard focus stays visible: a ring in the text color around the button.
+            let ring = CreateSolidBrush(TEXT);
+            FrameRgn(hdc, shape, ring, 1, 1);
+            DeleteObject(ring as _);
+        }
+        DeleteObject(brush as _);
+        DeleteObject(shape as _);
+        SetBkMode(hdc, TRANSPARENT as _);
+        SetTextColor(hdc, 0x00FFFFFF);
+        DrawTextW(
+            hdc,
+            w!("確定"),
+            -1,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+}
+
+unsafe extern "system" fn maintenance_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> isize {
+    match message {
+        WM_INITDIALOG => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam) };
+            let layout = unsafe { &mut *(lparam as *mut Option<Layout>) };
+            let mut rules: Vec<_> = MAINTENANCE_BUTTONS
+                .iter()
+                .map(|&id| Rule::new(id, [End, End], [Start, Start]))
+                .collect();
+            rules.extend(
+                DIVIDERS
+                    .take(4)
+                    .map(|id| Rule::new(id, [Start, End], [Start, Start])),
+            );
+            *layout = Layout::capture(hwnd, &rules).ok();
+            let checked = if crate::control::auto_update_disabled_marker()
+                .is_ok_and(|marker| !marker.exists())
+            {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            };
+            unsafe { CheckDlgButton(hwnd, AUTO_UPDATE, checked) };
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return card(wparam, lparam),
+        WM_SIZE => {
+            let layout = unsafe {
+                (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Option<Layout>).as_ref()
+            };
+            if let Some(layout) = layout.and_then(Option::as_ref) {
+                unsafe { layout.handle(hwnd, message, lparam) };
+            }
+            thin_dividers(hwnd);
+        }
+        WM_COMMAND if (wparam >> 16) as u32 == BN_CLICKED => {
+            let id = (wparam & 0xffff) as i32;
+            let Some(&(_, argument)) = MAINTENANCE_ACTIONS.iter().find(|(action, _)| *action == id)
+            else {
+                return 0;
+            };
+            if let Err(error) = std::env::current_exe().and_then(|program| {
+                std::process::Command::new(program)
+                    .arg(argument)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+            }) {
+                let text = wide(&format!("無法完成操作：{error}"));
+                unsafe {
+                    MessageBoxW(hwnd, text.as_ptr(), w!("小狼毫 Rust"), MB_OK | MB_ICONWARNING)
+                };
+            }
+        }
+        _ => return 0,
+    }
+    1
 }
 
 struct Switcher<'a> {
@@ -120,26 +644,26 @@ unsafe extern "system" fn switcher_proc(
     lparam: LPARAM,
 ) -> isize {
     match message {
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return card(wparam, lparam),
         WM_INITDIALOG => {
             let state = unsafe { &mut *(lparam as *mut Switcher<'_>) };
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam) };
             let rules = [
+                Rule::new(2310, [Start, End], [Start, Start]),
                 Rule::new(SCHEMAS, [Start, Half], [Start, End]),
                 Rule::new(SCHEMA_DESCRIPTION, [Half, End], [Start, End]),
-                Rule::new(HOTKEY_HELP, [Start, End], [End, End]),
-                Rule::new(HOTKEYS, [Start, Half], [End, End]),
-                Rule::new(GET_SCHEMATA, [Start, Start], [End, End]),
-                Rule::new(IDOK, [Half, Half], [End, End]),
+                Rule::new(2401, [Start, End], [End, End]),
+                Rule::new(HOTKEY_HELP, [Start, Start], [End, End]),
+                Rule::new(HOTKEYS, [Start, End], [End, End]),
             ];
             if let Err(error) = Layout::capture(hwnd, &rules).and_then(|layout| {
                 state.layout = Some(layout);
                 populate_switcher(hwnd, state.settings)
             }) {
                 state.error = Some(error);
-                unsafe { EndDialog(hwnd, IDCANCEL as isize) };
             }
         }
-        WM_SIZE | WM_GETMINMAXINFO => {
+        WM_SIZE => {
             let state =
                 unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Switcher<'_>).as_ref() };
             let Some(layout) = state.and_then(|state| state.layout.as_ref()) else {
@@ -148,12 +672,8 @@ unsafe extern "system" fn switcher_proc(
             if !unsafe { layout.handle(hwnd, message, lparam) } {
                 return 0;
             }
-            if message == WM_SIZE {
-                let list = unsafe { GetDlgItem(hwnd, SCHEMAS) };
-                if let Ok(width) = schema_column_width(list) {
-                    unsafe { SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, width as LPARAM) };
-                }
-            }
+            thin_dividers(hwnd);
+            fill_schema_column(unsafe { GetDlgItem(hwnd, SCHEMAS) });
         }
         WM_NOTIFY if wparam == SCHEMAS as WPARAM => {
             let header = unsafe { &*(lparam as *const NMHDR) };
@@ -171,69 +691,33 @@ unsafe extern "system" fn switcher_proc(
             }
             return 0;
         }
-        WM_CLOSE => {
-            unsafe { EndDialog(hwnd, IDCANCEL as isize) };
-        }
-        WM_COMMAND => match (wparam & 0xffff) as i32 {
-            IDCANCEL => {
-                unsafe { EndDialog(hwnd, IDCANCEL as isize) };
-            }
-            GET_SCHEMATA => {
-                unsafe {
-                    MessageBoxW(
-                        hwnd,
-                        w!("下載輸入方案須使用另行驗證的專用工具。可繼續使用現有的輸入方案。"),
-                        w!("【小狼毫】"),
-                        MB_OK | MB_ICONINFORMATION,
-                    )
-                };
-            }
-            IDOK => {
-                let state =
-                    unsafe { &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Switcher<'_>) };
-                let list = unsafe { GetDlgItem(hwnd, SCHEMAS) };
-                let selected: Vec<_> = (0..state.settings.schemas.len())
-                    .map(|index| unsafe {
-                        SendMessageW(list, LVM_GETITEMSTATE, index, LVIS_STATEIMAGEMASK as LPARAM)
-                            == CHECKED_IMAGE as isize
-                    })
-                    .collect();
-                if !selected.is_empty() && !selected.iter().any(|&on| on) {
-                    unsafe {
-                        MessageBoxW(
-                            hwnd,
-                            w!("請至少選擇一個輸入方案。"),
-                            w!("小狼毫 Rust"),
-                            MB_OK | MB_ICONWARNING,
-                        )
-                    };
-                } else {
-                    state.selection = Some(selected);
-                    unsafe { EndDialog(hwnd, IDOK as isize) };
-                }
-            }
-            _ => return 0,
-        },
         _ => return 0,
     }
     1
 }
 
-fn schema_column_width(list: HWND) -> io::Result<i32> {
+/// Sizes the only column to the list's client width, which already excludes a shown scroll bar.
+fn fill_schema_column(list: HWND) {
     let mut area = RECT::default();
-    if unsafe { GetClientRect(list, &mut area) } == 0 {
-        return Err(io::Error::last_os_error());
+    if unsafe { GetClientRect(list, &mut area) } != 0 {
+        unsafe { SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, area.right as LPARAM) };
     }
-    Ok(area.right - area.left - 20)
 }
 
 fn populate_switcher(hwnd: HWND, settings: &Settings) -> io::Result<()> {
     let list = unsafe { GetDlgItem(hwnd, SCHEMAS) };
-    let flags = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT;
+    let flags = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+    unsafe {
+        // The Explorer theme gives the list Windows 11 selection; a 1-pixel-wide image list
+        // sets a roomier 28-pixel row height.
+        SetWindowTheme(list, w!("Explorer"), ptr::null());
+        let rows = ImageList_Create(1, px(hwnd, 28), ILC_COLOR32, 1, 0);
+        SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, rows as LPARAM);
+    }
     let mut heading = wide("方案名稱");
     let column = LVCOLUMNW {
         mask: LVCF_WIDTH | LVCF_TEXT,
-        cx: schema_column_width(list)?,
+        cx: 100,
         pszText: heading.as_mut_ptr(),
         ..Default::default()
     };
@@ -274,11 +758,16 @@ fn populate_switcher(hwnd: HWND, settings: &Settings) -> io::Result<()> {
             return Err(io::Error::other("could not add a schema to the list"));
         }
     }
-    let hotkeys = wide(&settings.hotkeys);
-    unsafe {
-        SetDlgItemTextW(hwnd, HOTKEYS, hotkeys.as_ptr());
-        EnableWindow(GetDlgItem(hwnd, HOTKEYS), 0);
-    }
+    fill_schema_column(list);
+    // librime names keys the X11 way ("Control+grave, F4"); show them as people type them.
+    let hotkeys = wide(
+        &settings
+            .hotkeys
+            .replace("Control", "Ctrl")
+            .replace("grave", "`")
+            .replace(", ", "、"),
+    );
+    unsafe { SetDlgItemTextW(hwnd, HOTKEYS, hotkeys.as_ptr()) };
     Ok(())
 }
 
@@ -300,8 +789,8 @@ impl Appearance<'_> {
             BST_UNCHECKED
         };
         unsafe {
-            EnableWindow(GetDlgItem(hwnd, SELECT_FONT), 0);
             CheckDlgButton(hwnd, INLINE_PREEDIT, checked);
+            SetWindowTheme(GetDlgItem(hwnd, COLOR_SCHEME), w!("Explorer"), ptr::null());
         }
         for scheme in &self.settings.schemes {
             let name = wide(&scheme.name);
@@ -364,37 +853,49 @@ unsafe extern "system" fn appearance_proc(
     lparam: LPARAM,
 ) -> isize {
     match message {
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return card(wparam, lparam),
         WM_INITDIALOG => {
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam) };
             let state = unsafe { &mut *(lparam as *mut Appearance<'_>) };
             let rules = [
+                Rule::new(2310, [Start, End], [Start, Start]),
                 Rule::new(COLOR_SCHEME, [Start, Half], [Start, End]),
                 Rule::new(PREVIEW, [Half, End], [Start, End]),
-                Rule::new(PREVIEW_HINT, [Half, End], [Start, Start]),
-                Rule::new(SELECT_FONT, [Start, Start], [End, End]),
-                Rule::new(IDOK, [Half, Half], [End, End]),
-                Rule::new(INLINE_PREEDIT, [End, End], [End, End]),
+                Rule::new(PREVIEW_HINT, [Half, End], [End, End]),
+                Rule::new(2401, [Start, End], [End, End]),
+                Rule::new(INLINE_PREEDIT, [Start, Start], [End, End]),
             ];
             if let Err(error) = Layout::capture(hwnd, &rules).and_then(|layout| {
                 state.layout = Some(layout);
                 state.populate(hwnd)
             }) {
                 state.error = Some(error);
-                unsafe { EndDialog(hwnd, IDCANCEL as isize) };
             }
         }
-        WM_SIZE | WM_GETMINMAXINFO => {
+        WM_SIZE => {
             let state = unsafe {
                 (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Appearance<'_>).as_ref()
             };
-            return isize::from(
-                state
-                    .and_then(|state| state.layout.as_ref())
-                    .is_some_and(|layout| unsafe { layout.handle(hwnd, message, lparam) }),
-            );
+            let handled = state
+                .and_then(|state| state.layout.as_ref())
+                .is_some_and(|layout| unsafe { layout.handle(hwnd, message, lparam) });
+            thin_dividers(hwnd);
+            return isize::from(handled);
         }
-        WM_CLOSE => {
-            unsafe { EndDialog(hwnd, IDCANCEL as isize) };
+        // Sent before WM_INITDIALOG, so it only uses the window's DPI.
+        WM_MEASUREITEM if wparam == COLOR_SCHEME as WPARAM => {
+            let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+            item.itemHeight = px(hwnd, 32) as u32;
+        }
+        WM_DRAWITEM if wparam == COLOR_SCHEME as WPARAM => {
+            let state = unsafe {
+                (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Appearance<'_>).as_ref()
+            };
+            let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+            if let Some(scheme) = state.and_then(|state| state.settings.schemes.get(item.itemID as usize)) {
+                let white = unsafe { GetStockObject(WHITE_BRUSH) } as HBRUSH;
+                draw_choice(hwnd, item, white, &scheme.name);
+            }
         }
         WM_DRAWITEM if wparam == PREVIEW as WPARAM => {
             let state = unsafe {
@@ -408,20 +909,6 @@ unsafe extern "system" fn appearance_proc(
             preview::draw(item, state.colors, inline);
         }
         WM_COMMAND => match (wparam & 0xffff) as i32 {
-            IDCANCEL => {
-                unsafe { EndDialog(hwnd, IDCANCEL as isize) };
-            }
-            IDOK => {
-                let state = unsafe {
-                    &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Appearance<'_>)
-                };
-                state.selection = state.current(hwnd);
-                if state.inline_touched {
-                    state.inline_selection =
-                        Some(unsafe { IsDlgButtonChecked(hwnd, INLINE_PREEDIT) } == BST_CHECKED);
-                }
-                unsafe { EndDialog(hwnd, IDOK as isize) };
-            }
             INLINE_PREEDIT if (wparam >> 16) as u32 == BN_CLICKED => {
                 let state = unsafe {
                     &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Appearance<'_>)
@@ -445,3 +932,4 @@ unsafe extern "system" fn appearance_proc(
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
+

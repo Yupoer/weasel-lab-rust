@@ -40,7 +40,7 @@ function Invoke-Step([string]$name, [string]$file, [string[]]$arguments) {
 $mutex = [Threading.Mutex]::new($false, 'Local\WeaselRustAutoUpdate')
 if (!$mutex.WaitOne(0)) { return }
 try {
-  # The tray's 自動更新 check mark removes this marker; 檢查新版本 leaves a one-shot request that still runs.
+  # The settings 維護 page's 自動更新 box removes this marker; 檢查新版本 leaves a one-shot request that still runs.
   $userRoot = Join-Path $env:LOCALAPPDATA 'WeaselRustLab'
   $requested = Join-Path $userRoot 'check-update-requested'
   $manual = Test-Path -LiteralPath $requested
