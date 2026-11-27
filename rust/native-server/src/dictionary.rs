@@ -47,9 +47,9 @@ pub(crate) fn execute(
             dictionaries.backup(&CString::new(name.0)?)?;
             let path = file
                 .to_str()
-                .ok_or_else(|| invalid("無法顯示詞典快照路徑"))?;
+                .ok_or_else(|| invalid("無法顯示詞庫快照路徑"))?;
             if !file.is_file() || fs::metadata(&file)?.len() == 0 {
-                return Err(io::Error::other("找不到已輸出的詞典快照"));
+                return Err(io::Error::other("找不到已匯出的詞庫快照"));
             }
             Ok(ControlResult::File(path.to_owned()))
         }
@@ -77,7 +77,7 @@ pub(crate) fn execute(
             let count = dictionaries.export(&CString::new(name.0)?, &stage.utf8_path()?)?;
             let mut contents = File::open(&stage.0)?;
             if contents.metadata()?.len() == 0 {
-                return Err(io::Error::other("找不到已導出的文本碼表"));
+                return Err(io::Error::other("找不到已匯出的文字碼表"));
             }
             let mut output = OpenOptions::new()
                 .write(true)
@@ -88,7 +88,7 @@ pub(crate) fn execute(
             let info = file_information(&output)?;
             if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1
             {
-                return Err(invalid("導出路徑指向連結"));
+                return Err(invalid("匯出路徑指向連結"));
             }
             output.set_len(0)?;
             io::copy(&mut contents, &mut output)?;
@@ -134,7 +134,7 @@ pub(crate) fn verify_sync_location(engine: &Engine, config: &data::Config) -> io
                     if check_owned_file(&file)? {
                         let snapshot = fs::read_to_string(&file)?;
                         if snapshot_name(&snapshot)?.0 != name {
-                            return Err(invalid("同步快照的詞典名稱與檔案名稱不符"));
+                            return Err(invalid("同步快照的詞庫名稱與檔案名稱不符"));
                         }
                     }
                 }
@@ -160,7 +160,7 @@ fn sync_paths(
             .is_some_and(|path| normalize(path) == normalize(&expected))
     {
         return Err(invalid(
-            "詞典同步路徑必須位於小狼毫 Rust 的 user\\sync 資料夾",
+            "詞庫同步路徑必須位於小狼毫 Rust 的 user\\sync 資料夾",
         ));
     }
     Name::read(
@@ -171,7 +171,7 @@ fn sync_paths(
     )?;
     for directory in [&sync, &backup] {
         if owned_metadata(directory)?.is_some_and(|metadata| !metadata.is_dir()) {
-            return Err(invalid("詞典同步路徑不是資料夾"));
+            return Err(invalid("詞庫同步路徑不是資料夾"));
         }
     }
     Ok((sync, backup))
@@ -185,7 +185,7 @@ impl<'a> Name<'a> {
             || name.eq_ignore_ascii_case(".temp")
             || name.encode_utf16().count() > 255 - SNAPSHOT_EXTENSION.len()
         {
-            return Err(invalid("無效的用戶詞典名稱"));
+            return Err(invalid("無效的使用者詞庫名稱"));
         }
         Ok(Self(name))
     }
@@ -239,11 +239,11 @@ fn snapshot_name(snapshot: &str) -> io::Result<Name<'_>> {
             _ => continue,
         };
         if previous.is_some() || value.contains('\t') {
-            return Err(invalid("快照中的詞典資訊無效"));
+            return Err(invalid("快照中的詞庫資訊無效"));
         }
     }
     let Some(name) = name.filter(|_| db_type == Some("userdb")) else {
-        return Err(invalid("不是 Rime 用戶詞典快照"));
+        return Err(invalid("不是 Rime 使用者詞庫快照"));
     };
     // Older snapshots include the DB extension. GetDbName strips from its last occurrence.
     Name::read(
@@ -257,14 +257,14 @@ fn check_database(config: &data::Config, name: &str, must_exist: bool) -> io::Re
     let path = config.user.join(&filename);
     if let Some(metadata) = owned_metadata(&path)? {
         if !metadata.is_dir() {
-            return Err(invalid("用戶詞典不是 LevelDB 資料夾"));
+            return Err(invalid("使用者詞庫不是 LevelDB 資料夾"));
         }
         for entry in fs::read_dir(path)? {
             check_owned_file(&entry?.path())?;
         }
     } else if must_exist || owned_metadata(&config.shared.join(filename))?.is_some() {
         // The librime DB resolver will fall back to the shared directory if given the chance.
-        return Err(invalid("找不到小狼毫 Rust 用戶資料夾中的詞典"));
+        return Err(invalid("找不到小狼毫 Rust 使用者資料夾中的詞庫"));
     }
     Ok(())
 }
@@ -287,7 +287,7 @@ fn selected_file<'a>(text: &'a str, extensions: &[&str]) -> io::Result<&'a Path>
                 extensions.iter().any(|ext| filename.ends_with(ext))
             })
     {
-        return Err(invalid("請選擇本機的詞典檔案"));
+        return Err(invalid("請選擇本機的詞庫檔案"));
     }
     Ok(path)
 }
@@ -303,7 +303,7 @@ fn validate_export_path(path: &Path) -> io::Result<()> {
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.to_ascii_lowercase().ends_with(SNAPSHOT_EXTENSION))
     {
-        return Err(invalid("請使用不同於詞典快照的檔案名稱"));
+        return Err(invalid("請使用不同於詞庫快照的檔案名稱"));
     }
     Ok(())
 }
@@ -311,7 +311,7 @@ fn validate_export_path(path: &Path) -> io::Result<()> {
 fn owned_metadata(path: &Path) -> io::Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
-            Err(invalid(format!("詞典路徑含有連結：{}", path.display())))
+            Err(invalid(format!("詞庫路徑含有連結：{}", path.display())))
         }
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -324,7 +324,7 @@ fn check_owned_file(path: &Path) -> io::Result<bool> {
         return Ok(false);
     };
     if !metadata.is_file() {
-        return Err(invalid(format!("詞典路徑不是檔案：{}", path.display())));
+        return Err(invalid(format!("詞庫路徑不是檔案：{}", path.display())));
     }
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -332,7 +332,7 @@ fn check_owned_file(path: &Path) -> io::Result<bool> {
         .open(path)?;
     let info = file_information(&file)?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
-        return Err(invalid(format!("詞典檔案有其他連結：{}", path.display())));
+        return Err(invalid(format!("詞庫檔案有其他連結：{}", path.display())));
     }
     Ok(true)
 }

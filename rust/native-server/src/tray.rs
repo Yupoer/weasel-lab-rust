@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use weasel_native_protocol::{
     PROFILE_NAME,
-    menu::{MENU, MenuEntry, RESIDENT_TRAY_CLASS, SHOW_TRAY_MENU},
+    menu::{MENU, RESIDENT_TRAY_CLASS, SHOW_TRAY_MENU},
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -359,11 +359,12 @@ fn popup(hwnd: HWND, point: POINT) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     for entry in MENU {
-        let appended = match entry {
-            MenuEntry::Separator => unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, null()) },
-            MenuEntry::Command { id, text, .. } => {
+        let appended = match entry.item() {
+            None => unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, null()) },
+            Some((id, text, _, checked)) => {
                 let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-                unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, text.as_ptr()) }
+                let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+                unsafe { AppendMenuW(menu.0, flags, id as usize, text.as_ptr()) }
             }
         };
         if appended == 0 {
@@ -391,8 +392,8 @@ fn popup(hwnd: HWND, point: POINT) -> io::Result<bool> {
     if selected == 0 {
         return Ok(false);
     }
-    let argument = MENU.into_iter().find_map(|entry| match entry {
-        MenuEntry::Command { id, argument, .. } if id == selected => Some(argument),
+    let argument = MENU.iter().find_map(|entry| match entry.item() {
+        Some((id, _, argument, _)) if id == selected => Some(argument),
         _ => None,
     });
     let argument = argument.ok_or_else(|| io::Error::other("unexpected tray menu selection"))?;
