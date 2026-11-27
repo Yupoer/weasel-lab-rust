@@ -78,6 +78,7 @@ switch ($Action) {
   'Undo' {
     $current = (Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName
     if ($current -ceq $runValue) { Remove-ItemProperty -LiteralPath $runKey -Name $runName }
+    Unregister-ScheduledTask -TaskName "WeaselRustServer-$env:USERNAME" -Confirm:$false -ErrorAction SilentlyContinue
     if ((Has-Tip (Read-InputState)) -and ![WeaselRustLab.Input]::InstallLayoutOrTip($apiTip, 1)) {
       throw 'Switch to the old keyboard before retrying the Rust-only removal.'
     }
