@@ -88,7 +88,7 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT, colors: PanelColors, inline: bool) {
     };
     let mut measured = RECT::default();
     let window_text = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
-    text(w!("輸入欄"), rect(0, 0, 184, 17), unsafe {
+    text(w!("輸入框"), rect(0, 0, 184, 17), unsafe {
         GetSysColor(COLOR_BTNTEXT)
     });
     rounded(

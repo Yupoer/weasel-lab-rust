@@ -202,8 +202,8 @@ unsafe extern "system" fn switcher_proc(
                     unsafe {
                         MessageBoxW(
                             hwnd,
-                            w!("至少要選用一項吧。"),
-                            w!("小狼毫不是這般用法"),
+                            w!("請至少選擇一個輸入方案。"),
+                            w!("小狼毫 Rust"),
                             MB_OK | MB_ICONWARNING,
                         )
                     };
@@ -346,9 +346,9 @@ impl Appearance<'_> {
 
     fn redraw_preview(&self, hwnd: HWND) {
         let hint = if unsafe { IsDlgButtonChecked(hwnd, INLINE_PREEDIT) } == BST_CHECKED {
-            w!("預覽：未確認組字在輸入欄")
+            w!("預覽：未確認組字在輸入框")
         } else {
-            w!("預覽：未確認組字在候選窗上方")
+            w!("預覽：未確認組字在候選視窗上方")
         };
         unsafe {
             SetDlgItemTextW(hwnd, PREVIEW_HINT, hint);

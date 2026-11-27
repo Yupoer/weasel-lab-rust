@@ -12,43 +12,43 @@ LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL
 
 IDD_SWITCHER_SETTING DIALOGEX 0, 0, 316, 190
 STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
-CAPTION "【小狼毫】方案選單設定"
+CAPTION "【小狼毫】輸入方案設定"
 FONT 9, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     LTEXT           "請勾選所需的輸入方案：",IDC_STATIC1,7,7,89,8
     CONTROL         "",IDC_SCHEMA_LIST,"SysListView32",LVS_REPORT | LVS_ALIGNLEFT | WS_BORDER | WS_TABSTOP,7,21,126,103
-    LTEXT           "選中列表中的輸入方案以查看簡介",IDC_SCHEMA_DESCRIPTION,144,21,165,103
-    LTEXT           "在小狼毫裏，以下快捷鍵可喚出方案選單，以切換模式或選用其他輸入方案。",4100,7,132,273,8
+    LTEXT           "選取清單中的輸入方案即可查看說明",IDC_SCHEMA_DESCRIPTION,144,21,165,103
+    LTEXT           "在小狼毫中，按下列快速鍵可開啟方案選單，切換模式或改用其他輸入方案。",4100,7,132,273,8
     EDITTEXT        IDC_HOTKEYS,7,147,126,14,ES_AUTOHSCROLL
-    PUSHBUTTON      "獲取更多輸入方案...",IDC_GET_SCHEMATA,7,169,90,14
+    PUSHBUTTON      "取得更多輸入方案...",IDC_GET_SCHEMATA,7,169,90,14
     DEFPUSHBUTTON   "確定",IDOK,133,169,50,14
 END
 
 IDD_STYLE_SETTING DIALOGEX 0, 0, 316, 190
 STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
-CAPTION "【小狼毫】介面風格設定"
+CAPTION "【小狼毫】外觀設定"
 FONT 9, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     LTEXT           "請選取你喜歡的配色：",IDC_STATIC1,7,7,81,8
     LISTBOX         IDC_COLOR_SCHEME,7,21,147,138,LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "預覽：未確認組字在候選窗上方",4104,162,21,147,10
+    LTEXT           "預覽：未確認組字在候選視窗上方",4104,162,21,147,10
     CONTROL         "",IDC_PREVIEW,"Static",SS_OWNERDRAW,162,32,147,127
-    PUSHBUTTON      "設定字體...",IDC_SELECT_FONT,7,169,53,14
+    PUSHBUTTON      "設定字型...",IDC_SELECT_FONT,7,169,53,14
     DEFPUSHBUTTON   "確定",IDOK,131,169,53,14
-    AUTOCHECKBOX    "行內組字（在輸入欄顯示）",4103,199,169,110,14,WS_TABSTOP
+    AUTOCHECKBOX    "行內組字（在輸入框顯示）",4103,199,169,110,14,WS_TABSTOP
 END
 
 IDD_DICT_MANAGEMENT DIALOGEX 0, 0, 316, 185
 STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
-CAPTION "【小狼毫】用戶詞典管理"
+CAPTION "【小狼毫】使用者詞庫管理"
 FONT 9, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    LTEXT           "用戶詞典列表：",IDC_STATIC1,7,7,57,8
+    LTEXT           "使用者詞庫清單：",IDC_STATIC1,7,7,57,8
     LISTBOX         IDC_USER_DICT_LIST,7,23,108,155,LBS_SORT | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "當你需要將包含輸入習慣的用戶詞典遷移到另一份配備了Rime輸入法的系統，請在左列選中詞典名稱，「輸出詞典快照」，將快照文件傳到另一系統上，「合入詞典快照」。快照文件中的詞條將合併到其所屬的詞典中。",4101,128,23,181,45
-    PUSHBUTTON      "輸出詞典快照",IDC_BACKUP,128,73,84,14
-    PUSHBUTTON      "合入詞典快照",IDC_RESTORE,225,73,84,14
-    LTEXT           "「導出文本碼表」，是爲輸入方案製作者設計的功能，將使用期間新造的詞組以Rime詞典中的碼表格式導出，以便查看、編輯。「導入文本碼表」可用於將其他來源的詞庫整理成TSV格式後導入到Rime。在Rime輸入法之間轉移數據，請用詞典快照。",4102,128,98,181,44
-    PUSHBUTTON      "導出文本碼表",IDC_EXPORT,128,148,84,14
-    PUSHBUTTON      "導入文本碼表",IDC_IMPORT,225,148,84,14
+    LTEXT           "若要把含有輸入習慣的使用者詞庫搬到另一台裝有 Rime 的電腦，請在左側選取詞庫，按「匯出詞庫快照」，把快照檔複製到另一台電腦後按「匯入詞庫快照」。快照檔中的詞條會合併到對應的詞庫。",4101,128,23,181,45
+    PUSHBUTTON      "匯出詞庫快照",IDC_BACKUP,128,73,84,14
+    PUSHBUTTON      "匯入詞庫快照",IDC_RESTORE,225,73,84,14
+    LTEXT           "「匯出文字碼表」是給輸入方案作者用的功能，會把使用期間新造的詞以 Rime 碼表格式匯出，方便檢視和編輯。「匯入文字碼表」可把其他來源的詞庫整理成 TSV 格式後匯入 Rime。要在 Rime 輸入法之間轉移資料，請使用詞庫快照。",4102,128,98,181,44
+    PUSHBUTTON      "匯出文字碼表",IDC_EXPORT,128,148,84,14
+    PUSHBUTTON      "匯入文字碼表",IDC_IMPORT,225,148,84,14
 END
