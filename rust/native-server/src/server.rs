@@ -5,7 +5,7 @@ use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use weasel_native_protocol::{
     Candidate, Composition, ControlAction, ControlResult, DictionaryAction, Frame, MAX_MESSAGE,
@@ -255,7 +255,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
 
     let mut sessions = HashMap::new();
     let mut pending_settings = None;
-    let mut deployed_at = None;
+    let mut deployed_at = last_build_time(&config);
     // `_` keeps the engine's lifetime; a `'_` here would ask for any lifetime instead.
     let mut redeploy = |sessions: &mut HashMap<Peer, _>,
                         resident: &mut Option<_>,
@@ -473,6 +473,18 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
 enum Rebuild {
     Always,
     IfChanged,
+}
+
+/// librime records in user.yaml when its last full deploy finished.
+fn last_build_time(config: &Config) -> Option<SystemTime> {
+    let user = fs::read_to_string(config.user.join("user.yaml")).ok()?;
+    let seconds = user
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("last_build_time:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
 /// Whether any data source changed since `deployed_at`. Build output, user databases and the
@@ -792,9 +804,9 @@ fn disarm(session: &mut Session<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Health, Repair, sources_changed};
+    use super::{Health, Repair, last_build_time, sources_changed};
     use crate::data::Config;
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use weasel_rime_engine::DataMode;
 
     fn lose_letters(health: &mut Health) -> Option<Repair> {
@@ -833,11 +845,17 @@ mod tests {
             std::fs::create_dir_all(root.join(directory)).unwrap();
         }
         std::fs::write(root.join(r"user\lua\rime.lua"), "").unwrap();
-        let deployed_at = SystemTime::now() + Duration::from_millis(50);
-        std::thread::sleep(Duration::from_millis(100));
-        for own in [r"user\build\bo_mixin1.prism.bin", r"user\user.yaml", r"user\bo_mixin.userdb\000001.log"] {
+        let built = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 1;
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(
+            root.join(r"user\user.yaml"),
+            format!("var:\n  last_build_time: {built}\n"),
+        )
+        .unwrap();
+        for own in [r"user\build\bo_mixin1.prism.bin", r"user\bo_mixin.userdb\000001.log"] {
             std::fs::write(root.join(own), "").unwrap();
         }
+        let deployed_at = last_build_time(&config).unwrap();
         assert!(!sources_changed(&config, deployed_at));
         std::fs::write(root.join(r"user\lua\rime.lua"), "-- edited").unwrap();
         assert!(sources_changed(&config, deployed_at));
