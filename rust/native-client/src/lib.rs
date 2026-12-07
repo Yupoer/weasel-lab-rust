@@ -23,6 +23,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const REQUEST_BUDGET: Duration = Duration::from_millis(120);
+/// No key waits on the session a focus change opens. Abandoning it at the key budget dropped the
+/// half-open session, so the next key paid for a new one and also reached the application as
+/// English.
+const WARM_BUDGET: Duration = Duration::from_secs(2);
 const PENDING: u8 = 0;
 const SUBMITTED: u8 = 1;
 const CANCELLED: u8 = 2;
@@ -91,7 +95,7 @@ impl Client {
         if let Ok(queue) = self.start() {
             let _ = queue.inbox.send(Work {
                 job: Job::Warm,
-                deadline: Instant::now() + REQUEST_BUDGET,
+                deadline: Instant::now() + WARM_BUDGET,
             });
         }
     }
