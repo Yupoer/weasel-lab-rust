@@ -1,10 +1,13 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::{CStr, CString};
+use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use weasel_native_protocol::{
     Candidate, Composition, ControlAction, ControlResult, DictionaryAction, Frame, MAX_MESSAGE,
@@ -12,7 +15,16 @@ use weasel_native_protocol::{
 };
 use weasel_rime_engine::settings::INLINE_PREEDIT_CHOICE;
 use weasel_rime_engine::{Config as RimeConfig, DataMode, Engine, KeyEvent, Session};
-use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+};
+use windows_sys::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread,
+    MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, ProcessMemoryPriority, SetPriorityClass,
+    SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
 use crate::data::{Config, installed_root};
 use crate::deploy::stabilize_shared_config_times;
@@ -29,10 +41,82 @@ struct Connected<'a> {
     saved_mode: Option<bool>,
 }
 
-fn close_engine_sessions(peers: &mut HashMap<Peer, Connected<'_>>) {
+fn close_engine_sessions<'a>(
+    peers: &mut HashMap<Peer, Connected<'a>>,
+    resident: &mut Option<Session<'a>>,
+) {
+    *resident = None;
+    reset_peer_sessions(peers);
+}
+
+fn reset_peer_sessions(peers: &mut HashMap<Peer, Connected<'_>>) {
     for peer in peers.values_mut() {
         peer.session = None;
         peer.saved_mode = None;
+    }
+}
+
+/// librime unloads a dictionary when its last session closes. A session opened after that took
+/// up to 280 ms to open and 390 ms for its first key, past the TIP's 120 ms budget, so those keys
+/// reached the application as English. This session holds the dictionaries and user databases.
+fn resident_session(engine: &Engine) -> Option<Session<'_>> {
+    let mut session = engine.create_session().ok()?;
+    session.set_option(c"ascii_mode", false);
+    // Translators open their dictionaries on the first lookup.
+    session.process_key(KeyEvent {
+        keysym: 0x61,
+        modifiers: 0,
+    });
+    session.clear();
+    Some(session)
+}
+
+/// Task Scheduler starts the server at priority 7: below-normal CPU, low I/O and low memory
+/// priority. Under memory pressure Windows then evicts the mapped dictionaries first and reads
+/// them back behind other I/O, so keys stall for seconds. Run like the input it answers,
+/// whatever started the server.
+fn raise_priority() {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSetInformationProcess(
+            process: HANDLE,
+            class: i32,
+            information: *const std::ffi::c_void,
+            length: u32,
+        ) -> NTSTATUS;
+    }
+    const PROCESS_IO_PRIORITY: i32 = 33;
+    let io_priority_normal = 2u32;
+    let process = unsafe { GetCurrentProcess() };
+    if unsafe { SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS) } == 0
+        || unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0
+    {
+        eprintln!("Weasel Rust server CPU priority: {}", io::Error::last_os_error());
+    }
+    let memory = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: MEMORY_PRIORITY_NORMAL,
+    };
+    if unsafe {
+        SetProcessInformation(
+            process,
+            ProcessMemoryPriority,
+            (&raw const memory).cast(),
+            size_of_val(&memory) as u32,
+        )
+    } == 0
+    {
+        eprintln!("Weasel Rust server memory priority: {}", io::Error::last_os_error());
+    }
+    let status = unsafe {
+        NtSetInformationProcess(
+            process,
+            PROCESS_IO_PRIORITY,
+            (&raw const io_priority_normal).cast(),
+            size_of_val(&io_priority_normal) as u32,
+        )
+    };
+    if status < 0 {
+        eprintln!("Weasel Rust server I/O priority: NTSTATUS {status:#x}");
     }
 }
 
@@ -125,6 +209,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             format!("could not reserve the Weasel Rust pipe: {error}"),
         )
     })?;
+    raise_priority();
     if matches!(config.mode, DataMode::Deploy) {
         stabilize_shared_config_times(&config.shared)?;
     }
@@ -176,27 +261,56 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
 
     let mut sessions = HashMap::new();
     let mut pending_settings = None;
+    let mut deployed_at = last_build_time(&config);
     // `_` keeps the engine's lifetime; a `'_` here would ask for any lifetime instead.
-    let redeploy = |sessions: &mut HashMap<Peer, _>,
-                    frontend: &mut Option<_>,
-                    colors: &mut PanelColors| {
-        close_engine_sessions(sessions);
+    let mut redeploy = |sessions: &mut HashMap<Peer, _>,
+                        resident: &mut Option<_>,
+                        frontend: &mut Option<_>,
+                        colors: &mut PanelColors,
+                        rebuild: Rebuild| {
+        // librime re-reads every dictionary source to compare checksums, bo_mixin's 17 files once
+        // per schema that uses them: 0.8 s at normal priority, 9.7 s measured on a busy machine.
+        if matches!(rebuild, Rebuild::IfChanged)
+            && deployed_at.is_some_and(|at| !sources_changed(&config, at))
+            && schema_loaded(&engine)
+        {
+            reset_peer_sessions(sessions);
+            return Ok(());
+        }
+        close_engine_sessions(sessions, resident);
         drop(frontend.take());
+        let mut started = None;
         let result = (|| {
             stabilize_shared_config_times(&config.shared)?;
+            // After the file times stabilizing rewrites, before anything librime reads.
+            started = Some(SystemTime::now());
             engine.redeploy()?;
             deploy_appearance(&engine, &config)
         })();
+        if result.is_ok() {
+            deployed_at = started;
+        }
+        // Reload the dictionaries before replying, so no application's first key waits for it.
+        *resident = resident_session(&engine);
         *frontend = read_frontend();
         *colors = frontend
             .as_mut()
             .map_or_else(PanelColors::default, frontend::palette);
         result
     };
+    let mut resident = None;
     let mut health = Health::default();
     if !schema_loaded(&engine) {
-        let result = redeploy(&mut sessions, &mut frontend, &mut colors);
+        let result = redeploy(
+            &mut sessions,
+            &mut resident,
+            &mut frontend,
+            &mut colors,
+            Rebuild::Always,
+        );
         health.record("輸入法啟動時沒有載入輸入方案", result);
+    } else {
+        resident = resident_session(&engine);
     }
     for event in rx {
         match event {
@@ -237,19 +351,23 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                         ControlAction::Stop => Ok(ControlResult::Stopping {
                             pid: std::process::id(),
                         }),
-                        ControlAction::Redeploy => {
-                            redeploy(&mut sessions, &mut frontend, &mut colors)
-                                .map(|()| ControlResult::Done)
-                        }
+                        ControlAction::Redeploy => redeploy(
+                            &mut sessions,
+                            &mut resident,
+                            &mut frontend,
+                            &mut colors,
+                            Rebuild::IfChanged,
+                        )
+                        .map(|()| ControlResult::Done),
                         ControlAction::Sync => {
-                            close_engine_sessions(&mut sessions);
+                            close_engine_sessions(&mut sessions, &mut resident);
                             dictionary::verify_sync_location(&engine, &config)
                                 .and_then(|()| engine.sync_user_data())
                                 .map(|()| ControlResult::Done)
                         }
                         ControlAction::Dictionary(action) => {
                             if !matches!(action, DictionaryAction::List) {
-                                close_engine_sessions(&mut sessions);
+                                close_engine_sessions(&mut sessions, &mut resident);
                             }
                             dictionary::execute(&engine, &config, action)
                         }
@@ -287,9 +405,26 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                 };
                 let _ = reply.send(reply_value);
                 // The key has been answered; a repair only delays the keys after it.
-                if letter && health.observe(lost) {
-                    let result = redeploy(&mut sessions, &mut frontend, &mut colors);
-                    health.record("偵測到無法輸入中文", result);
+                match health.observe(letter, lost) {
+                    Some(Repair::Session) => {
+                        if let Some(connected) = sessions.get_mut(&peer)
+                            && let Some(session) = connected.session.take()
+                        {
+                            connected.saved_mode = Some(session.engine.is_ascii());
+                        }
+                        println!("Automatic repair: reopened a session that lost Chinese input");
+                    }
+                    Some(Repair::Redeploy) => {
+                        let result = redeploy(
+                            &mut sessions,
+                            &mut resident,
+                            &mut frontend,
+                            &mut colors,
+                            Rebuild::Always,
+                        );
+                        health.record("偵測到無法輸入中文", result);
+                    }
+                    None => {}
                 }
             }
             Event::Disconnected(peer) => {
@@ -307,6 +442,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             })
         {
             let (reload, reply) = pending_settings.take().expect("a settings save is pending");
+            resident = None;
             for peer in sessions.values_mut() {
                 if let Some(session) = peer.session.take() {
                     peer.saved_mode = Some(session.engine.is_ascii());
@@ -335,8 +471,91 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             let _ = reply
                 .send(result.map_or_else(|error| Reply::Error(error.to_string()), Reply::Control));
         }
+        if resident.is_none() {
+            resident = resident_session(&engine);
+        }
     }
     Ok(())
+}
+
+enum Rebuild {
+    Always,
+    IfChanged,
+}
+
+/// librime records in user.yaml when its last full deploy finished.
+fn last_build_time(config: &Config) -> Option<SystemTime> {
+    let user = fs::read_to_string(config.user.join("user.yaml")).ok()?;
+    let seconds = user
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("last_build_time:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// Whether any data source was written, replaced, added or removed since `deployed_at`. Build
+/// output, user databases and the state librime writes itself are not sources.
+fn sources_changed(config: &Config, deployed_at: SystemTime) -> bool {
+    let changed = |path: &Path| change_time(path).is_none_or(|at| at > deployed_at);
+    let mut directories = vec![config.shared.clone(), config.user.clone()];
+    if directories.iter().any(|root| changed(root)) {
+        return true;
+    }
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return true };
+            let name = entry.file_name().to_ascii_lowercase();
+            let skip = ["build", "sync", "trash", "user.yaml", "installation.yaml"]
+                .iter()
+                .any(|own| name == *own)
+                || name.to_string_lossy().ends_with(".userdb");
+            if skip && (directory == config.user || directory == config.shared) {
+                continue;
+            }
+            let path = entry.path();
+            if changed(&path) {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                directories.push(path);
+            }
+        }
+    }
+    false
+}
+
+/// NTFS moves a file's change time on every write, rename and replacement, and nothing can set
+/// it back. A copied file keeps its source's modification time, which can predate the last build.
+fn change_time(path: &Path) -> Option<SystemTime> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut basic = FILE_BASIC_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of_val(&basic) as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+    // FILETIME counts 100 ns intervals from 1601.
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    let since_unix = u64::try_from(basic.ChangeTime)
+        .ok()?
+        .checked_sub(UNIX_EPOCH_AS_FILETIME)?;
+    Some(UNIX_EPOCH + Duration::from_nanos(since_unix * 100))
 }
 
 /// Watches for the "only English comes out" failure: in Chinese mode, plain lowercase letters that
@@ -344,21 +563,43 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
 #[derive(Default)]
 struct Health {
     misses: u32,
+    session_reopened: bool,
     repaired: Option<Instant>,
     gave_up: bool,
 }
 
+#[derive(Debug, PartialEq)]
+enum Repair {
+    /// Reopen the failing application's session over the loaded dictionaries, in about 25 ms.
+    Session,
+    /// A reopened session failed the same way, so the deployed data itself is broken.
+    Redeploy,
+}
+
 impl Health {
-    const MISSES: u32 = 5;
+    const MISSES: u32 = 3;
     const RETRY: Duration = Duration::from_secs(30 * 60);
 
-    /// Counts one letter key. True once the failure is clear and an automatic repair is allowed.
-    fn observe(&mut self, lost: bool) -> bool {
-        self.misses = if lost { self.misses + 1 } else { 0 };
+    /// Counts one key. Names a repair once lost letters show the failure.
+    fn observe(&mut self, letter: bool, lost: bool) -> Option<Repair> {
+        if !letter {
+            return None;
+        }
+        if !lost {
+            self.misses = 0;
+            self.session_reopened = false;
+            return None;
+        }
+        self.misses += 1;
         if self.misses < Self::MISSES {
-            return false;
+            return None;
         }
         self.misses = 0;
+        if !self.session_reopened {
+            self.session_reopened = true;
+            return Some(Repair::Session);
+        }
+        self.session_reopened = false;
         if self.repaired.is_some_and(|at| at.elapsed() < Self::RETRY) {
             // Redeploying again would only repeat the same result; tell the user once instead.
             if !self.gave_up {
@@ -368,9 +609,9 @@ impl Health {
                     true,
                 );
             }
-            return false;
+            return None;
         }
-        true
+        Some(Repair::Redeploy)
     }
 
     fn record(&mut self, reason: &str, result: io::Result<()>) {
@@ -602,19 +843,69 @@ fn disarm(session: &mut Session<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::Health;
+    use super::{Health, Repair, last_build_time, sources_changed};
+    use crate::data::Config;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use weasel_rime_engine::DataMode;
+
+    fn lose_letters(health: &mut Health) -> Option<Repair> {
+        (0..Health::MISSES)
+            .map(|_| health.observe(true, true))
+            .last()
+            .flatten()
+    }
 
     #[test]
-    fn repairs_only_after_consecutive_lost_letters() {
+    fn reopens_the_session_before_redeploying() {
         let mut health = Health::default();
         for _ in 1..Health::MISSES {
-            assert!(!health.observe(true));
+            assert_eq!(health.observe(true, true), None);
         }
         // A letter that reaches Chinese input means the engine works; start counting again.
-        assert!(!health.observe(false));
-        for _ in 1..Health::MISSES {
-            assert!(!health.observe(true));
+        assert_eq!(health.observe(true, false), None);
+        assert_eq!(lose_letters(&mut health), Some(Repair::Session));
+        assert_eq!(lose_letters(&mut health), Some(Repair::Redeploy));
+        // Only consecutive failures escalate: a working reopened session settles it.
+        assert_eq!(lose_letters(&mut health), Some(Repair::Session));
+        assert_eq!(health.observe(true, false), None);
+        assert_eq!(lose_letters(&mut health), Some(Repair::Session));
+    }
+
+    #[test]
+    fn only_edited_sources_require_a_rebuild() {
+        let root = std::env::temp_dir().join(format!("weasel-sources-{}", std::process::id()));
+        let config = Config {
+            dll: root.join("rime.dll"),
+            shared: root.join("shared"),
+            user: root.join("user"),
+            mode: DataMode::AlreadyDeployed,
+        };
+        for directory in [r"shared", r"user\build", r"user\lua", r"user\bo_mixin.userdb"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
         }
-        assert!(health.observe(true));
+        let script = root.join(r"user\lua\rime.lua");
+        std::fs::write(&script, "").unwrap();
+        let built = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 1;
+        std::fs::write(
+            root.join(r"user\user.yaml"),
+            format!("var:\n  last_build_time: {built}\n"),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        for own in [r"user\build\bo_mixin1.prism.bin", r"user\bo_mixin.userdb\000001.log"] {
+            std::fs::write(root.join(own), "").unwrap();
+        }
+        let deployed_at = last_build_time(&config).unwrap();
+        assert!(!sources_changed(&config, deployed_at));
+        // Copying a file over a source keeps the copy's older modification time.
+        std::fs::write(&script, "-- replaced").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&script)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(built - 3600))
+            .unwrap();
+        assert!(sources_changed(&config, deployed_at));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
