@@ -60,7 +60,8 @@ const AUTO_UPDATE: i32 = 2106;
 /// Hairline dividers drawn as 1-unit-high statics filled with the separator color.
 const DIVIDERS: std::ops::RangeInclusive<i32> = 2401..=2405;
 /// Descriptions and hints shown in the secondary text color.
-const SECONDARY_TEXT: [i32; 8] = [
+const SECONDARY_TEXT: [i32; 9] = [
+    2315,
     2301,
     2302,
     2303,
@@ -596,6 +597,12 @@ unsafe extern "system" fn maintenance_proc(
                 BST_UNCHECKED
             };
             unsafe { CheckDlgButton(hwnd, AUTO_UPDATE, checked) };
+            let version = wide(&format!(
+                "版本 {}（{}）",
+                env!("CARGO_PKG_VERSION"),
+                env!("WEASEL_BUILD_COMMIT")
+            ));
+            unsafe { SetDlgItemTextW(hwnd, 2315, version.as_ptr()) };
         }
         WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return card(wparam, lparam),
         WM_SIZE => {
