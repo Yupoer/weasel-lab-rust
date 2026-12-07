@@ -63,11 +63,20 @@ try {
     try { Invoke-Step 'git fetch' $git @('-C', $source, 'fetch', '--quiet', 'origin', $branch) | Out-Null; $fetched = $true }
     catch { Write-Log "fetch attempt $attempt failed: $($_.Exception.Message)"; Start-Sleep -Seconds 30 }
   }
-  if (!$fetched) { Write-Log 'repository unreachable; skipped this sign-in'; return }
+  if (!$fetched) {
+    Write-Log 'repository unreachable; skipped this sign-in'
+    if ($manual) { Send-Notification '檢查更新失敗：無法連線到更新來源，請檢查網路後再試。' -Failure }
+    return
+  }
   $remote = Invoke-Step 'git rev-parse' $git @('-C', $source, 'rev-parse', "origin/$branch")
-  if (!$Force -and $remote -eq $config.InstalledCommit) { Write-Log "up to date at $remote"; return }
+  if (!$Force -and $remote -eq $config.InstalledCommit) {
+    Write-Log "up to date at $remote"
+    if ($manual) { Send-Notification "目前已是最新版（$($remote.Substring(0, 7))）。" }
+    return
+  }
   $short = $remote.Substring(0, 7)
   Write-Log "updating to $remote"
+  if ($manual) { Send-Notification "發現新版 $short，正在建置並安裝。" }
 
   Invoke-Step 'git checkout' $git @('-C', $source, 'checkout', '--quiet', '--force', '-B', $branch, "origin/$branch") | Out-Null
   Invoke-Step 'git clean' $git @('-C', $source, 'clean', '--quiet', '-fd') | Out-Null
@@ -99,6 +108,7 @@ try {
   $changed = @($next | Where-Object { $name = $_.Path; $_.Hash -ne ($previous | Where-Object Path -eq $name).Hash })
   if ($changed.Count -eq 0) {
     Write-Log "built $short; installed files already match"
+    if ($manual) { Send-Notification "目前已是最新版（$short）。" }
   } else {
     $previousPath = Join-Path $root 'installed-manifest.json'
     $previous | ConvertTo-Json | Set-Content -LiteralPath $previousPath -Encoding UTF8
