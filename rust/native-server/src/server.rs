@@ -1,8 +1,10 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::{CStr, CString};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,6 +16,10 @@ use weasel_native_protocol::{
 use weasel_rime_engine::settings::INLINE_PREEDIT_CHOICE;
 use weasel_rime_engine::{Config as RimeConfig, DataMode, Engine, KeyEvent, Session};
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+};
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread,
     MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, ProcessMemoryPriority, SetPriorityClass,
@@ -273,14 +279,16 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
         }
         close_engine_sessions(sessions, resident);
         drop(frontend.take());
-        let started = SystemTime::now();
+        let mut started = None;
         let result = (|| {
             stabilize_shared_config_times(&config.shared)?;
+            // After the file times stabilizing rewrites, before anything librime reads.
+            started = Some(SystemTime::now());
             engine.redeploy()?;
             deploy_appearance(&engine, &config)
         })();
         if result.is_ok() {
-            deployed_at = Some(started);
+            deployed_at = started;
         }
         // Reload the dictionaries before replying, so no application's first key waits for it.
         *resident = resident_session(&engine);
@@ -487,10 +495,14 @@ fn last_build_time(config: &Config) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
-/// Whether any data source changed since `deployed_at`. Build output, user databases and the
-/// state librime writes itself are not sources.
+/// Whether any data source was written, replaced, added or removed since `deployed_at`. Build
+/// output, user databases and the state librime writes itself are not sources.
 fn sources_changed(config: &Config, deployed_at: SystemTime) -> bool {
+    let changed = |path: &Path| change_time(path).is_none_or(|at| at > deployed_at);
     let mut directories = vec![config.shared.clone(), config.user.clone()];
+    if directories.iter().any(|root| changed(root)) {
+        return true;
+    }
     while let Some(directory) = directories.pop() {
         let Ok(entries) = fs::read_dir(&directory) else {
             return true;
@@ -505,18 +517,45 @@ fn sources_changed(config: &Config, deployed_at: SystemTime) -> bool {
             if skip && (directory == config.user || directory == config.shared) {
                 continue;
             }
-            let Ok(metadata) = entry.metadata() else {
-                return true;
-            };
-            if metadata.modified().map_or(true, |at| at > deployed_at) {
+            let path = entry.path();
+            if changed(&path) {
                 return true;
             }
-            if metadata.is_dir() {
-                directories.push(entry.path());
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                directories.push(path);
             }
         }
     }
     false
+}
+
+/// NTFS moves a file's change time on every write, rename and replacement, and nothing can set
+/// it back. A copied file keeps its source's modification time, which can predate the last build.
+fn change_time(path: &Path) -> Option<SystemTime> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut basic = FILE_BASIC_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of_val(&basic) as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+    // FILETIME counts 100 ns intervals from 1601.
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    let since_unix = u64::try_from(basic.ChangeTime)
+        .ok()?
+        .checked_sub(UNIX_EPOCH_AS_FILETIME)?;
+    Some(UNIX_EPOCH + Duration::from_nanos(since_unix * 100))
 }
 
 /// Watches for the "only English comes out" failure: in Chinese mode, plain lowercase letters that
@@ -844,20 +883,28 @@ mod tests {
         for directory in [r"shared", r"user\build", r"user\lua", r"user\bo_mixin.userdb"] {
             std::fs::create_dir_all(root.join(directory)).unwrap();
         }
-        std::fs::write(root.join(r"user\lua\rime.lua"), "").unwrap();
+        let script = root.join(r"user\lua\rime.lua");
+        std::fs::write(&script, "").unwrap();
         let built = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 1;
-        std::thread::sleep(Duration::from_millis(1100));
         std::fs::write(
             root.join(r"user\user.yaml"),
             format!("var:\n  last_build_time: {built}\n"),
         )
         .unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
         for own in [r"user\build\bo_mixin1.prism.bin", r"user\bo_mixin.userdb\000001.log"] {
             std::fs::write(root.join(own), "").unwrap();
         }
         let deployed_at = last_build_time(&config).unwrap();
         assert!(!sources_changed(&config, deployed_at));
-        std::fs::write(root.join(r"user\lua\rime.lua"), "-- edited").unwrap();
+        // Copying a file over a source keeps the copy's older modification time.
+        std::fs::write(&script, "-- replaced").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&script)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(built - 3600))
+            .unwrap();
         assert!(sources_changed(&config, deployed_at));
         std::fs::remove_dir_all(root).unwrap();
     }
