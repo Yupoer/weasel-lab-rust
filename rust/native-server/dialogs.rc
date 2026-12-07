@@ -74,6 +74,7 @@ BEGIN
     PUSHBUTTON      "使用者",2101,136,181,38,14
     PUSHBUTTON      "程式",2102,177,181,38,14
     PUSHBUTTON      "Log",2103,218,181,38,14
+    LTEXT           "",2315,16,200,240,10
 
 END
 

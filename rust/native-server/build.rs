@@ -1,6 +1,16 @@
 use std::{env, path::PathBuf};
 
 fn main() {
+    // The settings 維護 page shows which commit this build came from.
+    let commit = std::process::Command::new("git")
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=WEASEL_BUILD_COMMIT={commit}");
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
