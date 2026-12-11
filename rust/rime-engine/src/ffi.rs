@@ -168,6 +168,7 @@ api! {
     6 => fn join_maintenance_thread();
     7 => fn deployer_initialize(*mut Traits);
     9 => fn deploy() -> i32;
+    10 => fn deploy_schema(*const c_char) -> i32;
     11 => fn deploy_config_file(*const c_char, *const c_char) -> i32;
     12 => fn sync_user_data() -> i32;
     13 => fn create_session() -> SessionId;

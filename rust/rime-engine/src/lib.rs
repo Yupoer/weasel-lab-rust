@@ -1,6 +1,7 @@
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod deploy;
 pub mod dictionary;
 mod ffi;
 pub mod settings;
@@ -109,6 +110,21 @@ impl Engine {
         unsafe {
             (self.api.deployer_initialize)(ptr::null_mut());
             (self.api.deploy_config_file)(file.as_ptr(), version_key.as_ptr()) != 0
+        }
+    }
+
+    /// Compiles one schema and its dictionary, as a full deploy would, without the others.
+    pub fn deploy_schema(&self, schema_file: &CStr) -> bool {
+        unsafe {
+            (self.api.deployer_initialize)(ptr::null_mut());
+            (self.api.deploy_schema)(schema_file.as_ptr()) != 0
+        }
+    }
+
+    pub fn run_task(&self, task: &CStr) -> bool {
+        unsafe {
+            (self.api.deployer_initialize)(ptr::null_mut());
+            (self.api.run_task)(task.as_ptr()) != 0
         }
     }
 
