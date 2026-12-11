@@ -12,10 +12,10 @@ fn main() {
 
     for input in [
         "icons.rc",
-        "../../include/resource.h",
-        "../../resource/weasel.ico",
-        "../../resource/en.ico",
-        "../../resource/zh.ico",
+        "resource.h",
+        "../assets/weasel.ico",
+        "../assets/en.ico",
+        "../assets/zh.ico",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }

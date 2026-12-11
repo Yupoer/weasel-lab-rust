@@ -22,8 +22,8 @@ fn main() {
     for input in [
         "dialogs.rc",
         "dialogs.manifest",
-        "../../WeaselDeployer/resource.h",
-        "../../resource/weasel.ico",
+        "resource.h",
+        "../assets/weasel.ico",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }

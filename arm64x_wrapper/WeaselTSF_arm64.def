@@ -1,5 +1,0 @@
-EXPORTS
-	DllGetClassObject = weasellabARM64.dll.DllGetClassObject
-	DllCanUnloadNow = weasellabARM64.dll.DllCanUnloadNow
-	DllRegisterServer = weasellabARM64.dll.DllRegisterServer
-	DllUnregisterServer = weasellabARM64.dll.DllUnregisterServer
