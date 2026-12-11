@@ -60,27 +60,3 @@ The build needs both Windows MSVC Rust targets. If x86 standard libraries are al
 
 Before switching the default or removing the old Lab, compare typing at idle and under CPU load, check Caps behavior with the actual profile, and check the first focus change in a League practice session. Treat an unavailable engine or dropped key as a failure even if the app stays responsive.
 
-## Previous transport experiment
-
-## Input path
-
-The optional build keeps the existing Windows text service, candidate UI, and Rime server protocol. The Rust worker owns the pipe, its session, and its I/O buffers. Activation and focus callbacks can queue work without waiting for the server. Ordinary keys in an open session use one transaction. The Windows text service still waits for the key verdict before deciding whether to pass the key to the app. A late reply never causes a key that might have reached Rime to be sent again.
-
-The paired server supports preparation without making the new session active. It rejects keys for retired sessions and preserves the current session when an older one ends. Use it for testing the port. The old server accepts the same wire frame but does not provide these lifecycle guarantees.
-
-`rust/rime-engine` is a separate Rust interface to the installed librime C ABI. Its probe exercises Zhuyin, a table candidate, a Lua candidate, and commit in synthetic data. It is not the runtime server yet. The Windows service, UI, server, installer, and librime engine are not a complete Rust rewrite. Full engine replacement requires parity with the user's custom Lua and learned dictionaries.
-
-## Build and check the experiment
-
-Use Visual Studio 2022, a Windows SDK, Boost with matching Release libraries, and the Rust MSVC targets. Set up `weasel.props` as for the original build. For the paired server, stage matching librime headers in `include` and the x64 import library in `lib64`. The build does not run any IME binary or write Windows registration.
-
-```powershell
-cargo test --offline --locked --release -p weasel-tsf-transport
-pwsh -File coexistence/Build-RustTsf.ps1 -BoostRoot <boost-directory> -WithServer
-pwsh -File coexistence/Build-RustTsf.ps1 -Platform Win32 -BoostRoot <boost-directory>
-pwsh -File test/RustTsfHost/Verify.ps1 -Baseline <legacy-x64-dll> -Rust .audit/build-rust/weasellabx64.dll
-pwsh -File test/RustTsfHost/Verify.ps1 -KeyDll .audit/build-rust/weasellabx64.dll
-```
-
-The native comparison runs in the isolated sandbox with a controlled named pipe. It checks that both DLLs send requests and only the Rust build returns from activation and focus before the peer replies. The key check calls the real DLL key sink and reads a synthetic Chinese commit from the TSF document. Both checks ran on x64 and x86. See the [test host notes](../test/RustTsfHost/README.md) for the COM subscription substitute. The tests do not change the active Windows profile.
-
