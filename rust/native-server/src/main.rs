@@ -115,7 +115,7 @@ impl MenuAction {
         };
         match self {
             Self::Settings => settings::run(&config, |deployment| {
-                control::deploying(installed, || match deployment {
+                control::deploying(|| match deployment {
                     SettingsDeployment::CompileSchemes => {
                         let stage = staged_settings::Stage::prepare(&config)?;
                         control::redeploy(
@@ -147,7 +147,7 @@ impl MenuAction {
                 std::fs::create_dir_all(&logs)?;
                 control::open(logs.as_os_str())
             }
-            Self::Redeploy => control::deploying(installed, || {
+            Self::Redeploy => control::deploying(|| {
                 control::redeploy(&config, ControlAction::Redeploy)
             }),
             Self::Restart => {
