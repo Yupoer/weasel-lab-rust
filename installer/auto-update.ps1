@@ -32,8 +32,12 @@ function Invoke-Step([string]$name, [string]$file, [string[]]$arguments) {
   $out = Join-Path $logDir 'step.out'
   $err = Join-Path $logDir 'step.err'
   $quoted = @($arguments | ForEach-Object { '"' + $_ + '"' })
-  $process = Start-Process -FilePath $file -ArgumentList $quoted -Wait -PassThru -NoNewWindow `
+  # Start-Process -Wait also waits for descendants that inherited the redirected output, such as the
+  # lingering vctip.exe a build leaves behind; wait for this process alone.
+  $process = Start-Process -FilePath $file -ArgumentList $quoted -PassThru -NoNewWindow `
     -RedirectStandardOutput $out -RedirectStandardError $err
+  $null = $process.Handle
+  $process.WaitForExit()
   $text = (Get-Content -LiteralPath $out -Raw -ErrorAction SilentlyContinue)
   foreach ($stream in $out, $err) {
     Get-Content -LiteralPath $stream -ErrorAction SilentlyContinue | Add-Content -LiteralPath $log -Encoding UTF8
