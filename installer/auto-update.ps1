@@ -17,6 +17,11 @@ New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 function Write-Log([string]$message) {
   Add-Content -LiteralPath $log -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $message" -Encoding UTF8
 }
+# The settings 維護 page polls this file: "percent<TAB>message", percent -1 = failed.
+$statusPath = Join-Path $env:LOCALAPPDATA 'WeaselRustLab\update-status'
+function Set-Progress([int]$percent, [string]$text) {
+  [IO.File]::WriteAllText($statusPath, "$percent`t$text", [Text.UTF8Encoding]::new($false))
+}
 $script:notifier = $server
 function Send-Notification([string]$text, [switch]$Failure) {
   $kind = if ($Failure) { '--notify-error' } else { '--notify' }
@@ -49,6 +54,7 @@ try {
     Write-Log 'auto-update is turned off; skipped this sign-in'
     return
   }
+  Set-Progress 3 '正在檢查更新…'
   $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
   $source = $config.Source
   $branch = $config.Branch
@@ -65,33 +71,39 @@ try {
   }
   if (!$fetched) {
     Write-Log 'repository unreachable; skipped this sign-in'
+    Set-Progress -1 '無法連線到更新來源'
     if ($manual) { Send-Notification '檢查更新失敗：無法連線到更新來源，請檢查網路後再試。' -Failure }
     return
   }
   $remote = Invoke-Step 'git rev-parse' $git @('-C', $source, 'rev-parse', "origin/$branch")
   if (!$Force -and $remote -eq $config.InstalledCommit) {
     Write-Log "up to date at $remote"
+    Set-Progress 100 "目前已是最新版（$($remote.Substring(0, 7))）"
     if ($manual) { Send-Notification "目前已是最新版（$($remote.Substring(0, 7))）。" }
     return
   }
   $short = $remote.Substring(0, 7)
   Write-Log "updating to $remote"
   if ($manual) { Send-Notification "發現新版 $short，正在建置並安裝。" }
+  Set-Progress 12 "發現新版 $short，取得原始碼…"
 
   Invoke-Step 'git checkout' $git @('-C', $source, 'checkout', '--quiet', '--force', '-B', $branch, "origin/$branch") | Out-Null
   Invoke-Step 'git clean' $git @('-C', $source, 'clean', '--quiet', '-fd') | Out-Null
+  Set-Progress 20 '建置中（約需數分鐘）…'
   Invoke-Step 'build' $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $source 'coexistence\Build-NativeRust.ps1')) | Out-Null
   # League of Legends refuses to load an unknown unsigned TIP. When this machine trusts a local code-signing
   # certificate (enable-code-signing.ps1), sign the TIPs before packaging so the manifest records signed files.
   $signer = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
     Where-Object Subject -eq 'CN=Weasel Rust Local Code Signing' | Sort-Object NotAfter -Descending | Select-Object -First 1
   if ($signer) {
+    Set-Progress 60 '簽署中…'
     foreach ($arch in 'x64', 'x86') {
       $dll = Join-Path $source ".audit\native-release\$arch\weasel_rust_tip.dll"
       $signature = Set-AuthenticodeSignature -LiteralPath $dll -Certificate $signer -HashAlgorithm SHA256
       if ($signature.Status -ne 'Valid') { throw "Signing $arch TIP returned $($signature.Status): $($signature.StatusMessage)" }
     }
   }
+  Set-Progress 70 '封裝中…'
   $packages = Join-Path $root 'packages'
   $package = Join-Path $packages $short
   if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package -Recurse -Force }
@@ -108,8 +120,10 @@ try {
   $changed = @($next | Where-Object { $name = $_.Path; $_.Hash -ne ($previous | Where-Object Path -eq $name).Hash })
   if ($changed.Count -eq 0) {
     Write-Log "built $short; installed files already match"
+    Set-Progress 100 "目前已是最新版（$short）"
     if ($manual) { Send-Notification "目前已是最新版（$short）。" }
   } else {
+    Set-Progress 82 '安裝中…'
     $previousPath = Join-Path $root 'installed-manifest.json'
     $previous | ConvertTo-Json | Set-Content -LiteralPath $previousPath -Encoding UTF8
     Invoke-Step 'install' $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $source 'installer\update-rust-machine.ps1'),
@@ -119,6 +133,7 @@ try {
     $running = { @(Get-Process weasel-native-server -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -and $_.Path.StartsWith($program, [StringComparison]::OrdinalIgnoreCase) }) }
     $before = @(& $running | ForEach-Object Id)
+    Set-Progress 92 '重新啟動輸入法服務…'
     Invoke-Step 'restart' (Join-Path $env:windir 'System32\schtasks.exe') @('/run', '/tn', 'WeaselRustRestart') | Out-Null
     $restarted = $false
     for ($wait = 0; $wait -lt 30 -and !$restarted; $wait++) {
@@ -127,9 +142,11 @@ try {
     }
     if ($restarted) {
       Write-Log 'server restarted'
+      Set-Progress 100 "已更新到 $short"
       Send-Notification "小狼毫 Rust 已自動更新到 $short。重新開啟的程式會使用新版。"
     } else {
       Write-Log 'server did not restart'
+      Set-Progress -1 '已安裝，但服務沒有自動重新啟動；請登出再登入'
       Send-Notification "小狼毫 Rust 已安裝 $short，但服務沒有自動重新啟動。請登出再登入。" -Failure
     }
   }
@@ -143,6 +160,7 @@ try {
     Remove-Item -Recurse -Force -ErrorAction Continue
 } catch {
   Write-Log "failed: $($_.Exception.Message)"
+  Set-Progress -1 "更新失敗：$($_.Exception.Message)"
   Send-Notification "小狼毫 Rust 自動更新失敗：$($_.Exception.Message)" -Failure
 } finally {
   $mutex.ReleaseMutex()

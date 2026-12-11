@@ -16,7 +16,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, CheckDlgButton, DRAWITEMSTRUCT, ICC_LISTVIEW_CLASSES,
-    INITCOMMONCONTROLSEX, InitCommonControlsEx, IsDlgButtonChecked, LVCF_TEXT, LVCF_WIDTH,
+    INITCOMMONCONTROLSEX, ICC_PROGRESS_CLASS, InitCommonControlsEx, PBM_SETPOS, IsDlgButtonChecked, LVCF_TEXT, LVCF_WIDTH,
     LVCOLUMNW, LVIF_TEXT, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETITEMSTATE,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMSTATE, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT, MEASUREITEMSTRUCT,
@@ -29,9 +29,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetDlgItem, GetWindowLongPtrW, GetWindowRect, HWND_TOP, IDCANCEL, IDOK,
     LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, MB_ICONWARNING, MB_OK, MessageBoxW,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
     WM_CTLCOLORDLG, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETMINMAXINFO,
-    WM_INITDIALOG, WM_MEASUREITEM, WM_NOTIFY, WM_SETFONT, WM_SIZE,
+    WM_INITDIALOG, WM_MEASUREITEM, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_TIMER,
 };
 use windows_sys::core::w;
 
@@ -57,6 +57,10 @@ const HOTKEY_HELP: i32 = 4100;
 const INLINE_PREEDIT: i32 = 4103;
 const PREVIEW_HINT: i32 = 4104;
 const AUTO_UPDATE: i32 = 2106;
+const UPDATE_TEXT: i32 = 2301;
+const UPDATE_PROGRESS: i32 = 2318;
+/// A status older than this is a finished or abandoned run, so the page shows its default text again.
+const UPDATE_STATUS_FRESH: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// Hairline dividers drawn as 1-unit-high statics filled with the separator color.
 const DIVIDERS: std::ops::RangeInclusive<i32> = 2401..=2405;
 /// Descriptions and hints shown in the secondary text color.
@@ -102,7 +106,7 @@ pub(crate) fn run(
     let settings = unsafe { Settings::open(&config.dll, &config.shared, &config.user) }?;
     let controls = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS,
     };
     if unsafe { InitCommonControlsEx(&controls) } == 0 {
         return Err(io::Error::other(
@@ -588,6 +592,7 @@ unsafe extern "system" fn maintenance_proc(
                     .take(4)
                     .map(|id| Rule::new(id, [Start, End], [Start, Start])),
             );
+            rules.push(Rule::new(UPDATE_PROGRESS, [Start, End], [Start, Start]));
             *layout = Layout::capture(hwnd, &rules).ok();
             let checked = if crate::control::auto_update_disabled_marker()
                 .is_ok_and(|marker| !marker.exists())
@@ -603,7 +608,10 @@ unsafe extern "system" fn maintenance_proc(
                 env!("WEASEL_BUILD_COMMIT")
             ));
             unsafe { SetDlgItemTextW(hwnd, 2315, version.as_ptr()) };
+            unsafe { SetTimer(hwnd, 1, 400, None) };
+            show_update_status(hwnd);
         }
+        WM_TIMER => show_update_status(hwnd),
         WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return card(wparam, lparam),
         WM_SIZE => {
             let layout = unsafe {
@@ -635,6 +643,30 @@ unsafe extern "system" fn maintenance_proc(
         _ => return 0,
     }
     1
+}
+
+/// Mirrors installer\auto-update.ps1's progress next to the 檢查新版本 button.
+fn show_update_status(hwnd: HWND) {
+    let status = crate::control::update_status_path().ok().and_then(|path| {
+        let age = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok()?.elapsed().ok()?;
+        if age > UPDATE_STATUS_FRESH {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let (percent, message) = text.trim_start_matches('\u{feff}').split_once('\t')?;
+        Some((percent.trim().parse::<isize>().ok()?, message.trim().to_owned()))
+    });
+    let (message, percent) = match status {
+        Some((percent, message)) => (message, percent),
+        None => ("登入時檢查並安裝新版本".to_owned(), -1),
+    };
+    let message = wide(&message);
+    let bar = unsafe { GetDlgItem(hwnd, UPDATE_PROGRESS) };
+    unsafe {
+        SetDlgItemTextW(hwnd, UPDATE_TEXT, message.as_ptr());
+        SendMessageW(bar, PBM_SETPOS, percent.max(0) as WPARAM, 0);
+        ShowWindow(bar, if percent >= 0 { SW_SHOW } else { SW_HIDE });
+    }
 }
 
 struct Switcher<'a> {
