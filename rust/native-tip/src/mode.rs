@@ -154,7 +154,7 @@ fn deploy_window(module: HMODULE, state: &Rc<Mode>) -> Option<HWND> {
     }
     .ok()?;
     // The window lives no longer than the ModeIndicator, which keeps this Rc.
-    unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, Rc::as_ptr(state) as isize) };
+    unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, Rc::as_ptr(state) as _) };
     // An elevated app would otherwise drop the status posted by a deploy at medium integrity.
     let _ = unsafe { ChangeWindowMessageFilterEx(window, DEPLOY_STATUS, MSGFLT_ALLOW, None) };
     Some(window)
