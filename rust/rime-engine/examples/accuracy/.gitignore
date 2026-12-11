@@ -1,0 +1,11 @@
+__pycache__/
+lm/*.npy
+lm/*.pkl
+lm/*.tsv
+lm/*.gram
+lm/m/
+lm/ws*/
+lm/logs/
+lm/corpus/
+lm/venv/
+lm/ngram/target/
