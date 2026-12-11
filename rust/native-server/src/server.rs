@@ -711,7 +711,6 @@ impl Health {
         match result {
             Ok(()) => {
                 log!(stdout, "Automatic redeploy: {reason}");
-                notify(format!("{reason}，已自動重新部署。"), false);
             }
             Err(error) => {
                 log!(stderr, "Automatic redeploy failed ({reason}): {error}");
