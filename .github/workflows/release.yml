@@ -18,6 +18,9 @@ jobs:
       # They come from the first Weasel Lab release, pinned by hash.
       BASE_TAG: v0.17.4-lab1
       BASE_SHA256: ff8c64e5e92f39186afbd0cd22887a909e854f486be3913ddad116e3db90ba97
+      # The Taiwan language model (rust/rime-engine/examples/accuracy/lm), published once as its own release.
+      MODEL_TAG: model-weasel-tw-1
+      MODEL_SHA256: 3b7e35853baa385da7ee7048be141ee05135ce1fde84b54dfb6db23ea3946ad5
     steps:
       - uses: actions/checkout@v4
 
@@ -34,6 +37,11 @@ jobs:
           "RIME_DLL=$program\rime.dll" >> $env:GITHUB_ENV
           "SHARED_DATA=$program\data" >> $env:GITHUB_ENV
 
+      - name: Fetch the language model
+        run: |
+          gh release download $env:MODEL_TAG --pattern 'weasel-tw.gram' --dir "$env:RUNNER_TEMP\model"
+          if ((Get-FileHash "$env:RUNNER_TEMP\model\weasel-tw.gram").Hash -ne $env:MODEL_SHA256) { throw 'Unexpected language model' }
+
       - name: Build
         run: ./coexistence/Build-NativeRust.ps1
 
@@ -44,7 +52,7 @@ jobs:
         run: |
           ./coexistence/New-RustPackage.ps1 -RimeDll $env:RIME_DLL -Output "$env:RUNNER_TEMP\package"
           ./installer/New-RustRelease.ps1 -Version "$env:GITHUB_REF_NAME" -Package "$env:RUNNER_TEMP\package" `
-            -Shared $env:SHARED_DATA -OutDir "$env:RUNNER_TEMP\release"
+            -Shared $env:SHARED_DATA -Model "$env:RUNNER_TEMP\model\weasel-tw.gram" -OutDir "$env:RUNNER_TEMP\release"
 
       - name: Publish
         run: |
