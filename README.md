@@ -3,6 +3,22 @@
 基於小狼毫 0.17.4 / librime 1.17.0 的自用分支（分支 `local/lab-integrated`），可與原版小狼毫並存。
 **私人 repo，內含個人環境路徑，請勿公開。**
 
+## Rust 版 Release（其他電腦安裝）
+
+推 `v*` tag 會觸發 `.github/workflows/release.yml`：在 GitHub 上建置 Rust 版，把 `weasel-rust-lab-<tag>-win64.zip`（含 SHA256）發布到該 tag 的 Release。使用者不需要安裝 Rust 或 C++。
+
+```powershell
+git tag v0.1.1; git push origin v0.1.1   # 發布新版
+```
+
+安裝（Windows 10 1709+／11 x64，需已加入「中文（台灣）」語言）：解壓縮後在**一般（非系統管理員）**PowerShell 執行
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1
+```
+
+會跳一次 UAC，結束後登出再登入，Win+Space 選「Weasel Rust」。目前只支援首次安裝；zip 內的 librime 與標準方案取自 `v0.17.4-lab1` Release，個人方案與學習記錄不含在內。
+
 ## 與原版的差異
 
 - 洋蔥注音 mixin 方案（需另行放入使用者資料夾，見下方）。

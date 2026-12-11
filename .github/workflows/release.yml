@@ -1,0 +1,49 @@
+name: release
+
+# Pushing a tag such as v0.1.1 builds the Rust input method and publishes a self-contained zip
+# on the GitHub release of that tag. Nothing has to be installed on the machine that uses it.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # librime 1.17.0 (Lua plugin, Caps Lock patches) and the stock Rime schemas are not built here.
+      # They come from the first Weasel Lab release, pinned by hash.
+      BASE_TAG: v0.17.4-lab1
+      BASE_SHA256: ff8c64e5e92f39186afbd0cd22887a909e854f486be3913ddad116e3db90ba97
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add the 32-bit Rust target
+        run: rustup target add i686-pc-windows-msvc
+
+      - name: Fetch librime and the shared schemas
+        run: |
+          gh release download $env:BASE_TAG --pattern '*-win64.zip' --dir "$env:RUNNER_TEMP\base"
+          $zip = Get-ChildItem "$env:RUNNER_TEMP\base\*-win64.zip"
+          if ((Get-FileHash $zip).Hash -ne $env:BASE_SHA256) { throw "Unexpected base archive: $($zip.Name)" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\base\x"
+          $program = Get-ChildItem "$env:RUNNER_TEMP\base\x" -Recurse -Filter rime.dll | Select-Object -First 1 | Split-Path
+          "RIME_DLL=$program\rime.dll" >> $env:GITHUB_ENV
+          "SHARED_DATA=$program\data" >> $env:GITHUB_ENV
+
+      - name: Build
+        run: ./coexistence/Build-NativeRust.ps1
+
+      - name: Package
+        run: |
+          ./coexistence/New-RustPackage.ps1 -RimeDll $env:RIME_DLL -Output "$env:RUNNER_TEMP\package"
+          ./installer/New-RustRelease.ps1 -Version "$env:GITHUB_REF_NAME" -Package "$env:RUNNER_TEMP\package" `
+            -Shared $env:SHARED_DATA -OutDir "$env:RUNNER_TEMP\release"
+
+      - name: Publish
+        run: |
+          gh release create $env:GITHUB_REF_NAME --verify-tag --generate-notes --title "小狼毫 Rust Lab $env:GITHUB_REF_NAME" `
+            (Get-ChildItem "$env:RUNNER_TEMP\release\*.zip*").FullName
