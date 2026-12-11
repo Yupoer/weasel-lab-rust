@@ -48,6 +48,9 @@ pub(crate) fn call(config: &Config, action: ControlAction) -> io::Result<Control
 }
 
 pub(crate) fn redeploy(config: &Config, action: ControlAction, notify: bool) -> io::Result<()> {
+    if notify {
+        info("小狼毫 Rust 正在重新部署…");
+    }
     if !matches!(call(config, action)?, ControlResult::Done) {
         return Err(unexpected_response());
     }
