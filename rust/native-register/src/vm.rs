@@ -171,9 +171,15 @@ pub(crate) fn change(action: Action) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 let already_enabled = profile.dwCaps & TF_IPP_CAPS_SYSTRAYSUPPORT != 0;
                 let category = &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT;
-                if enabled && !already_enabled {
-                    categories.RegisterCategory(&CLSID, category, &CLSID)?;
-                } else if !enabled && already_enabled {
+                if enabled {
+                    // Every update re-registers all categories, so ones added since the
+                    // install reach existing machines too.
+                    for (name, category) in CATEGORIES {
+                        categories
+                            .RegisterCategory(&CLSID, &category, &CLSID)
+                            .map_err(|error| format!("RegisterCategory ({name}): {error}"))?;
+                    }
+                } else if already_enabled {
                     categories.UnregisterCategory(&CLSID, category, &CLSID)?;
                 }
             }

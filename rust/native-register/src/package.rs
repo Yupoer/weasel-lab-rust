@@ -8,7 +8,8 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 use windows::Win32::UI::TextServices::{
-    GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+    GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
 };
 use windows::core::GUID;
 
@@ -20,10 +21,12 @@ pub(crate) const OWNER_VALUE: &str = "WeaselRustPackage";
 pub(crate) const SERVER_KEY: &str = "InprocServer32";
 pub(crate) const THREADING_MODEL: &str = "Apartment";
 pub(crate) const DEFAULT_ENABLED: bool = false;
-pub(crate) const CATEGORIES: [(&str, GUID); 3] = [
+pub(crate) const CATEGORIES: [(&str, GUID); 4] = [
     ("keyboard", GUID_TFCAT_TIP_KEYBOARD),
     ("UI element support", GUID_TFCAT_TIPCAP_UIELEMENTENABLED),
     ("System Tray support", GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT),
+    // Without it TSF skips the TIP in apps on the Windows App SDK input stack, such as Aside.
+    ("immersive support", GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT),
 ];
 
 pub(crate) struct Dll {
