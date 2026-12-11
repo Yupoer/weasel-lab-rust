@@ -1,7 +1,7 @@
 #requires -Version 5.1
-# Lays out the release zip that Install.ps1 (installer\release) consumes, from the package that
-# coexistence\New-RustPackage.ps1 built and a directory of stock Rime shared data. Run by the release
-# workflow; PowerShell 7 writes the forward-slash zip paths that Windows PowerShell 5.1 extracts correctly.
+# Lays out the files that Install.ps1 (installer\release) consumes and wraps them in one Setup.exe, from the
+# package that coexistence\New-RustPackage.ps1 built and a directory of stock Rime shared data. Run by the
+# release workflow; needs Inno Setup 6.
 param(
   [Parameter(Mandatory)][string]$Version,
   [Parameter(Mandatory)][string]$Package,
@@ -22,8 +22,11 @@ foreach ($script in 'Install-WeaselRust', 'install-rust-machine', 'stage-rust-us
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release\Install.ps1') -Destination $root
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release\default.custom.yaml') -Destination (Join-Path $root 'seed\user')
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = Join-Path $OutDir "$name.zip"
-[IO.Compression.ZipFile]::CreateFromDirectory($root, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
-"$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant())  $name.zip" | Set-Content "$zip.sha256" -Encoding ASCII
-Get-Item $zip
+$iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") |
+  Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (!$iscc) { throw 'Inno Setup 6 (ISCC.exe) is not installed.' }
+& $iscc /Qp "/DVersion=$Version" "/DSource=$root" "/DOutDir=$OutDir" (Join-Path $PSScriptRoot 'release\setup.iss')
+if ($LASTEXITCODE -ne 0) { throw "ISCC failed (exit $LASTEXITCODE)" }
+$exe = Join-Path $OutDir "weasel-rust-lab-$Version-setup.exe"
+"$((Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant())  $(Split-Path $exe -Leaf)" | Set-Content "$exe.sha256" -Encoding ASCII
+Get-Item $exe
