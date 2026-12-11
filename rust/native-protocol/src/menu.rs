@@ -1,5 +1,12 @@
 pub const RESIDENT_TRAY_CLASS: &str = "WeaselRust.ResidentTray";
 pub const SHOW_TRAY_MENU: u32 = 0x8002; // WM_APP + 2
+/// Each TIP's input indicator owns a message-only window of this class. Whoever runs a deploy
+/// posts DEPLOY_STATUS to all of them, with one of the DEPLOY_* values as WPARAM.
+pub const DEPLOY_STATUS_CLASS: &str = "WeaselRust.DeployStatus";
+pub const DEPLOY_STATUS: u32 = 0x8003; // WM_APP + 3
+pub const DEPLOY_RUNNING: usize = 1;
+pub const DEPLOY_DONE: usize = 2;
+pub const DEPLOY_FAILED: usize = 3;
 
 pub enum MenuEntry {
     Separator,

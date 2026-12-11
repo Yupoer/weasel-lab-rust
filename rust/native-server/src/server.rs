@@ -341,6 +341,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
     let mut resident = None;
     let mut health = Health::default();
     if !schema_loaded(&engine) {
+        crate::tray::deploy_status(weasel_native_protocol::menu::DEPLOY_RUNNING);
         let result = redeploy(
             &mut sessions,
             &mut resident,
@@ -492,6 +493,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                         );
                     }
                     Some(Repair::Redeploy) => {
+                        crate::tray::deploy_status(weasel_native_protocol::menu::DEPLOY_RUNNING);
                         let result = redeploy(
                             &mut sessions,
                             &mut resident,
@@ -701,6 +703,11 @@ impl Health {
     fn record(&mut self, reason: &str, result: io::Result<()>) {
         self.repaired = Some(Instant::now());
         self.gave_up = false;
+        crate::tray::deploy_status(if result.is_ok() {
+            weasel_native_protocol::menu::DEPLOY_DONE
+        } else {
+            weasel_native_protocol::menu::DEPLOY_FAILED
+        });
         match result {
             Ok(()) => {
                 log!(stdout, "Automatic redeploy: {reason}");

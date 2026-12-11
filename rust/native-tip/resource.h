@@ -11,6 +11,16 @@
 #define IDI_HALF_SHAPE                  107
 #define IDR_MENU_POPUP_HANT             108
 #define IDR_MENU_POPUP_HANS             109
+#define IDI_DEPLOY_SPIN_0               110
+#define IDI_DEPLOY_SPIN_1               111
+#define IDI_DEPLOY_SPIN_2               112
+#define IDI_DEPLOY_SPIN_3               113
+#define IDI_DEPLOY_SPIN_4               114
+#define IDI_DEPLOY_SPIN_5               115
+#define IDI_DEPLOY_SPIN_6               116
+#define IDI_DEPLOY_SPIN_7               117
+#define IDI_DEPLOY_DONE                 120
+#define IDI_DEPLOY_FAILED               121
 #define IDS_STR_UNDER_MAINTENANCE       302
 #define ID_WEASELTRAY_QUIT              40001
 #define ID_WEASELTRAY_DEPLOY            40002
