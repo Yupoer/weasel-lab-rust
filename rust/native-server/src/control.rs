@@ -47,15 +47,25 @@ pub(crate) fn call(config: &Config, action: ControlAction) -> io::Result<Control
     }
 }
 
-pub(crate) fn redeploy(config: &Config, action: ControlAction, notify: bool) -> io::Result<()> {
+/// Runs a deploy with its progress on the input indicator and, when `notify`, in notifications.
+/// A failure's notification is left to the caller, which reports every failed command.
+pub(crate) fn deploying(notify: bool, work: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    use weasel_native_protocol::menu::{DEPLOY_DONE, DEPLOY_FAILED, DEPLOY_RUNNING};
+    crate::tray::deploy_status(DEPLOY_RUNNING);
     if notify {
         info("小狼毫 Rust 正在重新部署…");
     }
+    let result = work();
+    crate::tray::deploy_status(if result.is_ok() { DEPLOY_DONE } else { DEPLOY_FAILED });
+    if notify && result.is_ok() {
+        info("小狼毫 Rust 已重新部署。");
+    }
+    result
+}
+
+pub(crate) fn redeploy(config: &Config, action: ControlAction) -> io::Result<()> {
     if !matches!(call(config, action)?, ControlResult::Done) {
         return Err(unexpected_response());
-    }
-    if notify {
-        info("小狼毫 Rust 已重新部署。");
     }
     Ok(())
 }
