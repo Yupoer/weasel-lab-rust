@@ -13,6 +13,7 @@ use weasel_native_protocol::{
     Candidate, Composition, ControlAction, ControlResult, DictionaryAction, Frame, MAX_MESSAGE,
     Menu, PanelColors, Reply, Request, decode_request, encode, pipe_name,
 };
+use weasel_rime_engine::deploy::Changes;
 use weasel_rime_engine::settings::INLINE_PREEDIT_CHOICE;
 use weasel_rime_engine::{Config as RimeConfig, DataMode, Engine, KeyEvent, Session};
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
@@ -34,6 +35,15 @@ use crate::pipe::Pipe;
 use crate::staged_settings;
 
 type Peer = usize;
+
+/// Writes a line for the Log folder. Input keeps working when nobody reads the stream: a failed
+/// `println!` panics, and the release build aborts on a panic.
+macro_rules! log {
+    ($stream:ident, $($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(io::$stream(), $($arg)*);
+    }};
+}
 
 struct Connected<'a> {
     application: CString,
@@ -251,7 +261,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
         match crate::tray::start() {
             Ok(tray) => Some(tray),
             Err(error) => {
-                eprintln!("Weasel Rust tray: {error}");
+                log!(stderr, "Weasel Rust tray: {error}");
                 None
             }
         }
@@ -268,30 +278,60 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                         frontend: &mut Option<_>,
                         colors: &mut PanelColors,
                         rebuild: Rebuild| {
-        // librime re-reads every dictionary source to compare checksums, bo_mixin's 17 files once
-        // per schema that uses them: 0.8 s at normal priority, 9.7 s measured on a busy machine.
-        if matches!(rebuild, Rebuild::IfChanged)
-            && deployed_at.is_some_and(|at| !sources_changed(&config, at))
-            && schema_loaded(&engine)
-        {
+        let changes = match (rebuild, deployed_at) {
+            (Rebuild::IfChanged, Some(at)) if schema_loaded(&engine) => {
+                Some(changed_sources(&config, at))
+            }
+            _ => None,
+        };
+        if changes.as_ref().is_some_and(Changes::is_empty) {
             reset_peer_sessions(sessions);
             return Ok(());
         }
-        close_engine_sessions(sessions, resident);
+        // The resident session holds the compiled schemas and the files a deploy rewrites.
+        let appearance_only = changes.as_ref().is_some_and(|changes| {
+            !changes
+                .reach_schemas(&config.user.join("build"))
+                .unwrap_or(true)
+        });
+        if appearance_only {
+            reset_peer_sessions(sessions);
+        } else {
+            close_engine_sessions(sessions, resident);
+        }
         drop(frontend.take());
         let mut started = None;
         let result = (|| {
             stabilize_shared_config_times(&config.shared)?;
             // After the file times stabilizing rewrites, before anything librime reads.
             started = Some(SystemTime::now());
-            engine.redeploy()?;
+            let timer = Instant::now();
+            match &changes {
+                _ if appearance_only => {}
+                Some(changes) => {
+                    let deployed = engine.deploy_changes(&config.shared, &config.user, changes)?;
+                    log!(
+                        stdout,
+                        "Redeployed changes in {:?}: compiled {:?}, kept prisms {:?}",
+                        timer.elapsed(),
+                        deployed.compiled,
+                        deployed.kept
+                    );
+                }
+                None => {
+                    engine.redeploy()?;
+                    log!(stdout, "Redeployed everything in {:?}", timer.elapsed());
+                }
+            }
             deploy_appearance(&engine, &config)
         })();
         if result.is_ok() {
             deployed_at = started;
         }
         // Reload the dictionaries before replying, so no application's first key waits for it.
-        *resident = resident_session(&engine);
+        if resident.is_none() {
+            *resident = resident_session(&engine);
+        }
         *frontend = read_frontend();
         *colors = frontend
             .as_mut()
@@ -384,6 +424,15 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             }
             Event::Request(peer, request, reply) => {
                 let letter = matches!(request, Request::Key { keysym, modifiers: 0 } if (0x61..=0x7a).contains(&keysym));
+                let key = match request {
+                    Request::Key { keysym, modifiers } => Some((keysym, modifiers)),
+                    _ => None,
+                };
+                let before = sessions.get(&peer).and_then(|connected| {
+                    let session = connected.session.as_ref()?;
+                    Some((session.engine.is_ascii(), session.schema.clone()))
+                });
+                let timer = Instant::now();
                 let reply_value = match handle(
                     &engine,
                     frontend.as_mut(),
@@ -404,6 +453,31 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                     _ => true,
                 };
                 let _ = reply.send(reply_value);
+                // Keys past the TIP's budget reach the application as English.
+                if timer.elapsed() >= SLOW_REQUEST {
+                    log!(stdout, "Slow request: {:?} after {:?}", key, timer.elapsed());
+                }
+                // A mode or schema switch the user did not mean shows up as "only English".
+                if let (Some((keysym, modifiers)), Some((was_ascii, was_schema)), Some(connected)) =
+                    (key, before, sessions.get(&peer))
+                    && let Some(session) = &connected.session
+                {
+                    if session.engine.is_ascii() != was_ascii {
+                        log!(
+                            stdout,
+                            "{:?} switched to {} on key {keysym:#x} with modifiers {modifiers:#x}",
+                            connected.application,
+                            if was_ascii { "Chinese" } else { "English" },
+                        );
+                    }
+                    if session.schema != was_schema {
+                        log!(
+                            stdout,
+                            "{:?} switched schema {:?} -> {:?} on key {keysym:#x} with modifiers {modifiers:#x}",
+                            connected.application, was_schema, session.schema,
+                        );
+                    }
+                }
                 // The key has been answered; a repair only delays the keys after it.
                 match health.observe(letter, lost) {
                     Some(Repair::Session) => {
@@ -412,7 +486,10 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                         {
                             connected.saved_mode = Some(session.engine.is_ascii());
                         }
-                        println!("Automatic repair: reopened a session that lost Chinese input");
+                        log!(
+                            stdout,
+                            "Automatic repair: reopened a session that lost Chinese input"
+                        );
                     }
                     Some(Repair::Redeploy) => {
                         let result = redeploy(
@@ -478,6 +555,9 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
     Ok(())
 }
 
+const SLOW_REQUEST: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
 enum Rebuild {
     Always,
     IfChanged,
@@ -495,38 +575,42 @@ fn last_build_time(config: &Config) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
-/// Whether any data source was written, replaced, added or removed since `deployed_at`. Build
-/// output, user databases and the state librime writes itself are not sources.
-fn sources_changed(config: &Config, deployed_at: SystemTime) -> bool {
+/// The data sources written, replaced, added or removed since `deployed_at`. Build output, user
+/// databases and the state librime writes itself are not sources.
+fn changed_sources(config: &Config, deployed_at: SystemTime) -> Changes {
     let changed = |path: &Path| change_time(path).is_none_or(|at| at > deployed_at);
+    let mut changes = Changes::default();
     let mut directories = vec![config.shared.clone(), config.user.clone()];
-    if directories.iter().any(|root| changed(root)) {
-        return true;
-    }
+    // A directory's change time moves when an entry is added, removed or renamed.
+    changes.listing = directories.iter().any(|root| changed(root));
     while let Some(directory) = directories.pop() {
         let Ok(entries) = fs::read_dir(&directory) else {
-            return true;
+            changes.listing = true;
+            continue;
         };
         for entry in entries {
-            let Ok(entry) = entry else { return true };
-            let name = entry.file_name().to_ascii_lowercase();
+            let Ok(entry) = entry else {
+                changes.listing = true;
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_lowercase();
             let skip = ["build", "sync", "trash", "user.yaml", "installation.yaml"]
                 .iter()
                 .any(|own| name == *own)
-                || name.to_string_lossy().ends_with(".userdb");
+                || name.ends_with(".userdb");
             if skip && (directory == config.user || directory == config.shared) {
                 continue;
             }
             let path = entry.path();
             if changed(&path) {
-                return true;
+                changes.names.insert(name);
             }
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 directories.push(path);
             }
         }
     }
-    false
+    changes
 }
 
 /// NTFS moves a file's change time on every write, rename and replacement, and nothing can set
@@ -619,11 +703,11 @@ impl Health {
         self.gave_up = false;
         match result {
             Ok(()) => {
-                println!("Automatic redeploy: {reason}");
+                log!(stdout, "Automatic redeploy: {reason}");
                 notify(format!("{reason}，已自動重新部署。"), false);
             }
             Err(error) => {
-                eprintln!("Automatic redeploy failed ({reason}): {error}");
+                log!(stderr, "Automatic redeploy failed ({reason}): {error}");
                 notify(format!("{reason}，自動重新部署失敗：{error}"), true);
             }
         }
@@ -674,7 +758,7 @@ fn listen(mut waiting: Pipe, name: &[u16], tx: &Sender<Event>) -> io::Result<()>
                             io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
                         )
                     {
-                        eprintln!("Weasel Rust peer: {error}");
+                        log!(stderr, "Weasel Rust peer: {error}");
                     }
                 })?;
             // The first key waits for a reply from this new thread while the pipe opens.
@@ -843,7 +927,7 @@ fn disarm(session: &mut Session<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Health, Repair, last_build_time, sources_changed};
+    use super::{Health, Repair, changed_sources, last_build_time};
     use crate::data::Config;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use weasel_rime_engine::DataMode;
@@ -896,7 +980,7 @@ mod tests {
             std::fs::write(root.join(own), "").unwrap();
         }
         let deployed_at = last_build_time(&config).unwrap();
-        assert!(!sources_changed(&config, deployed_at));
+        assert!(changed_sources(&config, deployed_at).is_empty());
         // Copying a file over a source keeps the copy's older modification time.
         std::fs::write(&script, "-- replaced").unwrap();
         std::fs::File::options()
@@ -905,7 +989,8 @@ mod tests {
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(built - 3600))
             .unwrap();
-        assert!(sources_changed(&config, deployed_at));
+        let changes = changed_sources(&config, deployed_at);
+        assert!(changes.names.contains("rime.lua") && !changes.listing);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
