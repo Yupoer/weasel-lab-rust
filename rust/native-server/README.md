@@ -16,3 +16,15 @@ The smoke test checks both solo Shift keys, ASCII pass-through, the per-app ASCI
 To start the server with existing staged data, pass an absolute `--data-root` containing `shared`, `user`, and a `.weasel-rust-owner` file with the text `weasel-rust-v1`. Pass the absolute DLL path as `--rime-dll`. Add `--deploy` only to compile or update the staged data before serving. Otherwise the server uses the existing build. The ready message is `Weasel Rust server ready (librime 1.17.0)`.
 
 Use a synthetic data set or an audited copy of the shared and user data. Audit Lua and config paths for external references before starting a copied data set. The server rejects the live Rime and Weasel Lab data roots, Program Files data roots, and reparse points in the stage. The marker identifies the intended stage; it does not audit the data inside it.
+
+## Redeploy and the Log folder
+
+A redeploy compiles only what changed since the last one (`Engine::deploy_changes` in the engine package). With no change it only reopens the input sessions. A change that no compiled schema records, such as `weasel.custom.yaml`, redeploys the appearance and keeps the loaded dictionaries. A config change recompiles the affected schemas and keeps their prisms unless the `speller` or `translator` settings changed. A dictionary source change makes librime check and rebuild the dictionaries of the schemas that import it.
+
+`server.stdout` in the Log folder records each redeploy, every request that took 100 ms or more, and every key that switched an application between Chinese and English or to another schema. Keys past the TIP's 120 ms budget reach the application as English.
+
+To measure key round trips against the running server as a TIP sees them, run the example below. It composes Zhuyin and cancels it with Escape, so it commits nothing. Set `WEASEL_RUST_PIPE_SUFFIX` to measure a test server instead.
+
+```powershell
+cargo run --release --manifest-path rust/native-server/Cargo.toml --example live_latency -- 30
+```
