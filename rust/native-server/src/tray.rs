@@ -177,6 +177,11 @@ pub(crate) fn notify_resident(banner: &NOTIFYICONDATAW) -> bool {
     modify.hWnd = hwnd;
     modify.uFlags |= NIF_GUID;
     modify.guidItem = ICON_GUID;
+    // Windows queues a new banner behind the one on screen, so a quick redeploy's result
+    // would wait out the whole "正在重新部署" banner. An empty text removes the shown one first.
+    let mut dismiss = modify;
+    dismiss.szInfo = [0; 256];
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &dismiss) };
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &modify) != 0 }
 }
 
