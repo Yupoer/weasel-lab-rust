@@ -117,7 +117,7 @@ impl MenuAction {
                         ControlAction::PublishSchemaBuild {
                             stage_id: stage.id(),
                         },
-                        false,
+                        installed,
                     )?;
                     if let Err(error) = stage.finish() {
                         eprintln!(
@@ -127,10 +127,10 @@ impl MenuAction {
                     Ok(())
                 }
                 SettingsDeployment::SchemaList => {
-                    control::redeploy(&config, ControlAction::DeploySchemaList, false)
+                    control::redeploy(&config, ControlAction::DeploySchemaList, installed)
                 }
                 SettingsDeployment::Appearance => {
-                    control::redeploy(&config, ControlAction::DeployAppearance, false)
+                    control::redeploy(&config, ControlAction::DeployAppearance, installed)
                 }
             }),
             Self::Dictionary => dictionary::show(&config),
