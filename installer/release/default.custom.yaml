@@ -1,0 +1,6 @@
+patch:
+  "ascii_composer/switch_key":
+    Caps_Lock: noop
+    Shift_L: commit_text
+    Shift_R: commit_text
+  good_old_caps_lock: true
