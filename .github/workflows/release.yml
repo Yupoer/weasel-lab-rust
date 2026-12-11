@@ -1,6 +1,6 @@
 name: release
 
-# Pushing a tag such as v0.1.1 builds the Rust input method and publishes a self-contained zip
+# Pushing a tag such as v0.1.1 builds the Rust input method and publishes a single Setup.exe
 # on the GitHub release of that tag. Nothing has to be installed on the machine that uses it.
 on:
   push:
@@ -37,6 +37,9 @@ jobs:
       - name: Build
         run: ./coexistence/Build-NativeRust.ps1
 
+      - name: Install Inno Setup
+        run: if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
       - name: Package
         run: |
           ./coexistence/New-RustPackage.ps1 -RimeDll $env:RIME_DLL -Output "$env:RUNNER_TEMP\package"
@@ -46,4 +49,4 @@ jobs:
       - name: Publish
         run: |
           gh release create $env:GITHUB_REF_NAME --verify-tag --generate-notes --title "小狼毫 Rust Lab $env:GITHUB_REF_NAME" `
-            (Get-ChildItem "$env:RUNNER_TEMP\release\*.zip*").FullName
+            (Get-ChildItem "$env:RUNNER_TEMP\release\*-setup.exe*").FullName
