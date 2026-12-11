@@ -1,0 +1,10 @@
+# Language model for every shipped schema that includes grammar:/hant (bopomofo, luna_pinyin, terra_pinyin, ...).
+# weasel-tw.gram sits next to this file. See NOTICE-weasel-tw.md for where it comes from.
+hant:
+  grammar:
+    language: weasel-tw
+    collocation_max_length: 5
+    collocation_min_length: 2
+  translator/contextual_suggestions: true
+  translator/max_homophones: 7
+  translator/max_homographs: 7
