@@ -408,6 +408,11 @@ impl Shared {
             }
             Err(RequestError::Unsent) => {
                 trace!("request unsent");
+                // The application gets this key, but librime never saw it. Without a disarm, the
+                // release of a held Shift reads as a solo tap and switches to English.
+                if let Some(activation) = &mut self.state.borrow_mut().activation {
+                    activation.client.disarm();
+                }
                 false
             }
             Err(error @ (RequestError::Indeterminate | RequestError::Rejected(_))) => {

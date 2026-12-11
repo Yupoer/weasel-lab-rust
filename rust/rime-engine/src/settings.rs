@@ -44,6 +44,24 @@ impl Engine {
         let mut config = read_config(self, path, fs::read(path)?)?;
         schema_ids(&mut config, list)
     }
+
+    /// Parses YAML text, such as a compiled schema or a dictionary header, without deploying it.
+    pub fn parse_config(&self, path: &Path, yaml: Vec<u8>) -> io::Result<Config<'_>> {
+        read_config(self, path, yaml)
+    }
+}
+
+impl Config<'_> {
+    /// The string items of a list, or none if the list is absent.
+    pub fn get_list(&mut self, key: &CStr) -> io::Result<Vec<String>> {
+        let prefix = key.to_str().map_err(io::Error::other)?;
+        let items = entries(self, key, true)?.unwrap_or_default();
+        items
+            .into_iter()
+            .map(|item| Ok(self.get_string(&CString::new(format!("{prefix}/{item}"))?)))
+            .filter_map(Result::transpose)
+            .collect()
+    }
 }
 
 impl Settings {
