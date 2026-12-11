@@ -1,13 +1,13 @@
 #pragma code_page(65001)
 #include <windows.h>
 #include <commctrl.h>
-#include "../../WeaselDeployer/resource.h"
+#include "resource.h"
 
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 1 RT_MANIFEST "dialogs.manifest"
-100 ICON "../../resource/weasel.ico"
+100 ICON "../assets/weasel.ico"
 
-// Traditional Chinese dialog resources from WeaselDeployer/WeaselDeployer.rc.
+// Traditional Chinese dialog resources.
 LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL
 
 // One settings window in the Windows 11 style: a navigation column on the left, the page title,
