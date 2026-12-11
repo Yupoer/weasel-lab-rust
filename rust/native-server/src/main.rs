@@ -114,29 +114,30 @@ impl MenuAction {
             data::Config::read(args)?
         };
         match self {
-            Self::Settings => settings::run(&config, |deployment| match deployment {
-                SettingsDeployment::CompileSchemes => {
-                    let stage = staged_settings::Stage::prepare(&config)?;
-                    control::redeploy(
-                        &config,
-                        ControlAction::PublishSchemaBuild {
-                            stage_id: stage.id(),
-                        },
-                        installed,
-                    )?;
-                    if let Err(error) = stage.finish() {
-                        eprintln!(
-                            "Settings applied, but the private build could not be removed: {error}"
-                        );
+            Self::Settings => settings::run(&config, |deployment| {
+                control::deploying(installed, || match deployment {
+                    SettingsDeployment::CompileSchemes => {
+                        let stage = staged_settings::Stage::prepare(&config)?;
+                        control::redeploy(
+                            &config,
+                            ControlAction::PublishSchemaBuild {
+                                stage_id: stage.id(),
+                            },
+                        )?;
+                        if let Err(error) = stage.finish() {
+                            eprintln!(
+                                "Settings applied, but the private build could not be removed: {error}"
+                            );
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                SettingsDeployment::SchemaList => {
-                    control::redeploy(&config, ControlAction::DeploySchemaList, installed)
-                }
-                SettingsDeployment::Appearance => {
-                    control::redeploy(&config, ControlAction::DeployAppearance, installed)
-                }
+                    SettingsDeployment::SchemaList => {
+                        control::redeploy(&config, ControlAction::DeploySchemaList)
+                    }
+                    SettingsDeployment::Appearance => {
+                        control::redeploy(&config, ControlAction::DeployAppearance)
+                    }
+                })
             }),
             Self::Dictionary => dictionary::show(&config),
             Self::Sync => control::sync(&config),
@@ -146,7 +147,9 @@ impl MenuAction {
                 std::fs::create_dir_all(&logs)?;
                 control::open(logs.as_os_str())
             }
-            Self::Redeploy => control::redeploy(&config, ControlAction::Redeploy, installed),
+            Self::Redeploy => control::deploying(installed, || {
+                control::redeploy(&config, ControlAction::Redeploy)
+            }),
             Self::Restart => {
                 control::restart(&config, &control::logs(&config, installed)?)?;
                 if installed {
