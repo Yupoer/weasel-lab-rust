@@ -55,8 +55,9 @@ STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 10, "Microsoft JhengHei UI", 400, 0, 0x1
 BEGIN
     AUTOCHECKBOX    "自動更新",2106,16,12,150,12,WS_TABSTOP
-    LTEXT           "登入時檢查並安裝新版本",2301,16,25,170,10
+    LTEXT           "登入時檢查並安裝新版本",2301,16,25,170,10,SS_ENDELLIPSIS
     PUSHBUTTON      "檢查新版本",2107,192,17,64,14
+    CONTROL         "",2318,"msctls_progress32",PBS_SMOOTH | NOT WS_VISIBLE,16,38,240,4
     LTEXT           "",2401,16,44,240,1
     LTEXT           "重新部署",2311,16,53,150,10
     LTEXT           "重新編譯輸入方案；打不出中文時會自動執行",2302,16,66,170,10

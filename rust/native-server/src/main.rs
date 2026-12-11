@@ -85,6 +85,8 @@ impl MenuAction {
                 let marker =
                     control::auto_update_disabled_marker()?.with_file_name("check-update-requested");
                 std::fs::write(marker, b"")?;
+                let status = control::update_status_path()?;
+                std::fs::write(&status, "2\t準備檢查更新…")?;
                 let schtasks = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_default())
                     .join(r"System32\schtasks.exe");
                 let started = std::process::Command::new(schtasks)
@@ -94,6 +96,9 @@ impl MenuAction {
                     .stderr(std::process::Stdio::null())
                     .status()?
                     .success();
+                if !started {
+                    std::fs::write(&status, "-1\t尚未啟用自動更新")?;
+                }
                 control::info(if started {
                     "正在背景檢查更新，完成後會自動安裝並重新啟動。"
                 } else {
