@@ -1,12 +1,13 @@
 #requires -Version 5.1
 # Lays out the files that Install.ps1 (installer\release) consumes and wraps them in one Setup.exe, from the
-# package that coexistence\New-RustPackage.ps1 built and a directory of stock Rime shared data. Run by the
+# package that coexistence\New-RustPackage.ps1 built, a directory of stock Rime shared data and the weasel-tw.gram model. Run by the
 # release workflow; needs Inno Setup 6.
 param(
   [Parameter(Mandatory)][string]$Version,
   [Parameter(Mandatory)][string]$Package,
   [Parameter(Mandatory)][string]$Shared,
-  [Parameter(Mandatory)][string]$OutDir
+  [Parameter(Mandatory)][string]$OutDir,
+  [Parameter(Mandatory)][string]$Model
 )
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath (Join-Path $Shared 'default.yaml'))) { throw "No default.yaml in $Shared" }
@@ -16,6 +17,10 @@ $root = Join-Path $OutDir $name
 New-Item -ItemType Directory -Path $root, (Join-Path $root 'installer'), (Join-Path $root 'seed\user') | Out-Null
 Copy-Item -LiteralPath $Package -Destination (Join-Path $root 'package') -Recurse
 Copy-Item -LiteralPath $Shared -Destination (Join-Path $root 'shared') -Recurse
+# The language model goes beside the shared schemas; grammar.yaml points every grammar:/hant schema at it.
+Copy-Item -LiteralPath $Model -Destination (Join-Path $root 'shared\weasel-tw.gram')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release\grammar.yaml') -Destination (Join-Path $root 'shared')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release\NOTICE-weasel-tw.md') -Destination (Join-Path $root 'shared')
 foreach ($script in 'Install-WeaselRust', 'install-rust-machine', 'stage-rust-user-data', 'enable-rust-user') {
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot "$script.ps1") -Destination (Join-Path $root 'installer')
 }
