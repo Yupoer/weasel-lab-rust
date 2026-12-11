@@ -16,6 +16,7 @@ fn main() {
         "../assets/weasel.ico",
         "../assets/en.ico",
         "../assets/zh.ico",
+        "../assets",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }

@@ -185,6 +185,20 @@ pub(crate) fn notify_resident(banner: &NOTIFYICONDATAW) -> bool {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &modify) != 0 }
 }
 
+/// Posts a deploy state (`DEPLOY_*`) to every input indicator, which shows it instead of 中/英.
+pub(crate) fn deploy_status(status: usize) {
+    use weasel_native_protocol::menu::{DEPLOY_STATUS, DEPLOY_STATUS_CLASS};
+    let class: Vec<_> = DEPLOY_STATUS_CLASS.encode_utf16().chain([0]).collect();
+    let mut window = null_mut();
+    loop {
+        window = unsafe { FindWindowExW(HWND_MESSAGE, window, class.as_ptr(), null()) };
+        if window.is_null() {
+            break;
+        }
+        unsafe { PostMessageW(window, DEPLOY_STATUS, status, 0) };
+    }
+}
+
 /// Shows a Windows notification, on the resident tray icon when possible and otherwise on a
 /// short-lived icon of this process, which is kept until the banner has been read.
 pub(crate) fn notify(text: &str, error: bool) {

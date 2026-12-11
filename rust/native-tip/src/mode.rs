@@ -5,10 +5,13 @@ use std::os::windows::{ffi::OsStringExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::{ptr, rc::Rc};
-use weasel_native_protocol::menu::{MENU, MenuEntry, RESIDENT_TRAY_CLASS, SHOW_TRAY_MENU};
+use weasel_native_protocol::menu::{
+    DEPLOY_DONE, DEPLOY_FAILED, DEPLOY_RUNNING, DEPLOY_STATUS, DEPLOY_STATUS_CLASS, MENU, MenuEntry,
+    RESIDENT_TRAY_CLASS, SHOW_TRAY_MENU,
+};
 use weasel_native_protocol::{PROFILE_NAME, TIP_CLSID};
 use windows::Win32::Foundation::{
-    E_FAIL, E_INVALIDARG, E_POINTER, HMODULE, LPARAM, POINT, RECT, WPARAM,
+    E_FAIL, E_INVALIDARG, E_POINTER, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -20,8 +23,11 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::TextServices::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GetSystemMetrics, GetWindowThreadProcessId, HICON,
-    IMAGE_FLAGS, IMAGE_ICON, LoadImageW, PostMessageW, SM_CXSMICON, SM_CYSMICON,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, FindWindowW, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HICON, HWND_MESSAGE, IMAGE_FLAGS, IMAGE_ICON, KillTimer, LoadImageW,
+    MSGFLT_ALLOW, PostMessageW, RegisterClassW, SM_CXSMICON, SM_CYSMICON, SetTimer,
+    SetWindowLongPtrW, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{BOOL, BSTR, Error, GUID, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
@@ -29,13 +35,34 @@ pub(crate) struct ModeIndicator {
     manager: ITfLangBarItemMgr,
     item: ITfLangBarItem,
     state: Rc<Mode>,
+    deploy_window: Option<HWND>,
+    module: HMODULE,
 }
 
 struct Mode {
     ascii: Cell<Option<bool>>,
+    /// A redeploy's state, shown in place of 中/英 until it clears.
+    deploy: Cell<Option<Deploy>>,
     visible: Cell<bool>,
     sink: RefCell<Option<ITfLangBarItemSink>>,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Deploy {
+    /// The spinner frame, 0..SPIN_FRAMES.
+    Running(u16),
+    Done,
+    Failed,
+}
+
+const SPIN_FRAMES: u16 = 8;
+const SPIN_TIMER: usize = 1;
+const CLEAR_TIMER: usize = 2;
+const SPIN_INTERVAL_MS: u32 = 120;
+/// How long a result stays before 中/英 returns, unless typing clears it first.
+const RESULT_MS: u32 = 4000;
+/// A deploy whose result never arrives (its process was killed) stops spinning after this.
+const RUNNING_LIMIT_MS: u32 = 120_000;
 
 impl ModeIndicator {
     pub(crate) fn attach(thread: &ITfThreadMgr) -> Result<Self> {
@@ -51,6 +78,7 @@ impl ModeIndicator {
         }
         let state = Rc::new(Mode {
             ascii: Cell::new(None),
+            deploy: Cell::new(None),
             visible: Cell::new(true),
             sink: RefCell::default(),
         });
@@ -62,15 +90,23 @@ impl ModeIndicator {
         .into();
         let item = button.cast::<ITfLangBarItem>()?;
         unsafe { manager.AddItem(&item)? };
+        // Without this window the indicator still works; it only misses deploy status.
+        let deploy_window = deploy_window(module, &state);
         Ok(Self {
             manager,
             item,
             state,
+            deploy_window,
+            module,
         })
     }
 
     pub(crate) fn update(&self, ascii: Option<bool>) {
-        if self.state.ascii.replace(ascii) != ascii {
+        let typed_over_result = matches!(self.state.deploy.get(), Some(Deploy::Done | Deploy::Failed));
+        if typed_over_result {
+            self.state.deploy.set(None);
+        }
+        if self.state.ascii.replace(ascii) != ascii || typed_over_result {
             self.state
                 .notify(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP);
         }
@@ -80,7 +116,87 @@ impl ModeIndicator {
 impl Drop for ModeIndicator {
     fn drop(&mut self) {
         let _ = unsafe { self.manager.RemoveItem(&self.item) };
+        if let Some(window) = self.deploy_window {
+            let _ = unsafe { DestroyWindow(window) };
+            // Fails while another thread's indicator still uses the class; the last one removes it,
+            // so a reloaded DLL never finds the class pointing into the unloaded one.
+            let class: Vec<u16> = DEPLOY_STATUS_CLASS.encode_utf16().chain([0]).collect();
+            let _ = unsafe { UnregisterClassW(PCWSTR(class.as_ptr()), Some(self.module.into())) };
+        }
     }
+}
+
+fn deploy_window(module: HMODULE, state: &Rc<Mode>) -> Option<HWND> {
+    let class: Vec<u16> = DEPLOY_STATUS_CLASS.encode_utf16().chain([0]).collect();
+    let registration = WNDCLASSW {
+        lpfnWndProc: Some(deploy_proc),
+        hInstance: module.into(),
+        lpszClassName: PCWSTR(class.as_ptr()),
+        ..Default::default()
+    };
+    // Another thread of this process may have registered it already.
+    unsafe { RegisterClassW(&registration) };
+    let window = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(module.into()),
+            None,
+        )
+    }
+    .ok()?;
+    // The window lives no longer than the ModeIndicator, which keeps this Rc.
+    unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, Rc::as_ptr(state) as isize) };
+    // An elevated app would otherwise drop the status posted by a deploy at medium integrity.
+    let _ = unsafe { ChangeWindowMessageFilterEx(window, DEPLOY_STATUS, MSGFLT_ALLOW, None) };
+    Some(window)
+}
+
+unsafe extern "system" fn deploy_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let mode = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const Mode;
+    if mode.is_null() || !matches!(message, DEPLOY_STATUS | WM_TIMER) {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    let mode = unsafe { &*mode };
+    let next = match (message, wparam.0) {
+        (DEPLOY_STATUS, DEPLOY_RUNNING) => {
+            unsafe { SetTimer(Some(window), SPIN_TIMER, SPIN_INTERVAL_MS, None) };
+            unsafe { SetTimer(Some(window), CLEAR_TIMER, RUNNING_LIMIT_MS, None) };
+            Some(Deploy::Running(0))
+        }
+        (DEPLOY_STATUS, DEPLOY_DONE | DEPLOY_FAILED) => {
+            let _ = unsafe { KillTimer(Some(window), SPIN_TIMER) };
+            unsafe { SetTimer(Some(window), CLEAR_TIMER, RESULT_MS, None) };
+            Some(if wparam.0 == DEPLOY_DONE { Deploy::Done } else { Deploy::Failed })
+        }
+        (WM_TIMER, SPIN_TIMER) => match mode.deploy.get() {
+            Some(Deploy::Running(frame)) => Some(Deploy::Running((frame + 1) % SPIN_FRAMES)),
+            other => other,
+        },
+        (WM_TIMER, CLEAR_TIMER) => {
+            let _ = unsafe { KillTimer(Some(window), SPIN_TIMER) };
+            let _ = unsafe { KillTimer(Some(window), CLEAR_TIMER) };
+            None
+        }
+        _ => return LRESULT(0),
+    };
+    if mode.deploy.replace(next) != next {
+        mode.notify(TF_LBI_ICON | TF_LBI_TOOLTIP);
+    }
+    LRESULT(0)
 }
 
 impl Mode {
@@ -165,6 +281,12 @@ impl ITfLangBarItem_Impl for Button_Impl {
     }
 
     fn GetTooltipString(&self) -> Result<BSTR> {
+        match self.state.deploy.get() {
+            Some(Deploy::Running(_)) => return Ok(BSTR::from("小狼毫 Rust 正在重新部署…")),
+            Some(Deploy::Done) => return Ok(BSTR::from("小狼毫 Rust 已重新部署。")),
+            Some(Deploy::Failed) => return Ok(BSTR::from("小狼毫 Rust 重新部署失敗。")),
+            None => {}
+        }
         Ok(BSTR::from(match self.state.ascii.get() {
             Some(true) => "英文模式。單按 Shift 切換，按右鍵開啟選單。",
             Some(false) => "中文模式。單按 Shift 切換，按右鍵開啟選單。",
@@ -237,10 +359,13 @@ impl ITfLangBarItemButton_Impl for Button_Impl {
     }
 
     fn GetIcon(&self) -> Result<HICON> {
-        // Resource IDs from icons.rc. The profile logo lives at index 0.
-        let id = match self.state.ascii.get() {
-            Some(true) => 101,
-            _ => 102,
+        // Resource IDs from icons.rc and resource.h. The profile logo lives at index 0.
+        let id = match (self.state.deploy.get(), self.state.ascii.get()) {
+            (Some(Deploy::Running(frame)), _) => 110 + frame,
+            (Some(Deploy::Done), _) => 120,
+            (Some(Deploy::Failed), _) => 121,
+            (None, Some(true)) => 101,
+            (None, _) => 102,
         };
         let icon = unsafe {
             LoadImageW(
