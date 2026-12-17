@@ -11,7 +11,7 @@
 git tag v0.1.1; git push origin v0.1.1   # 發布新版
 ```
 
-安裝（Windows 10 1709+／11 x64，需已加入「中文（台灣）」語言）：從 Release 下載 `setup.exe`，直接雙擊，約一分鐘，中途會跳一次 Windows 權限確認。完成後登出再登入，Win+Space 選「Weasel Rust」。目前只支援首次安裝（已安裝會停止並顯示原因）；librime 與標準方案取自 `v0.17.4-lab1` Release，個人方案與學習記錄不含在內。安裝檔由 Inno Setup 打包，內部仍呼叫 `installer\release\Install.ps1`，使用者不需要碰腳本。
+安裝（Windows 10 1709+／11 x64，需已加入「中文（台灣）」語言）：從 Release 下載 `setup.exe`，直接雙擊，約一到兩分鐘，中途會跳一次 Windows 權限確認，並有安裝位置頁（固定在 Program Files，不可更改）與進度條。完成後 Win+Space 選「小狼毫 Rust」即可使用，不必登出。已經安裝過再執行一次是更新兼修復：程式檔不同才會要求權限，缺少的輸入法項目、開機啟動與服務會補回，使用者資料（`runtime\user`）不會被覆蓋，共用資料只補上不存在的檔案。台灣語言模型（約 444 MB，`model-weasel-tw-1` Release，SHA256 固定）不包在安裝檔內，安裝時才下載；下載失敗可選擇不裝語言模型繼續。librime 與標準方案取自 `v0.17.4-lab1` Release，個人方案與學習記錄不含在內。安裝檔由 Inno Setup 打包，內部呼叫 `installer\Install-WeaselRust.ps1` 分步驟執行，使用者不需要碰腳本。
 
 ## 與原版的差異
 

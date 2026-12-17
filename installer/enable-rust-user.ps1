@@ -46,12 +46,18 @@ function Has-Tip($list) { $tip -in @($list.Languages | ForEach-Object { $_.Tips 
 
 switch ($Action) {
   'Enable' {
-    if (Test-Path -LiteralPath $beforePath) { throw 'A user profile receipt exists; inspect actual state before retrying.' }
     $before = Read-InputState
-    if (!('zh-Hant-TW' -in @($before.Languages.Tag)) -or (Has-Tip $before)) {
-      throw 'Expected existing Traditional Chinese (Taiwan) and no Rust TIP.'
+    if (!('zh-Hant-TW' -in @($before.Languages.Tag))) { throw 'Expected existing Traditional Chinese (Taiwan).' }
+    # The receipt records the state before the first install, for Undo. A repair keeps it and only compares with now.
+    $receipt = Test-Path -LiteralPath $beforePath
+    if (Has-Tip $before) {
+      if (!$receipt) { throw 'The Rust TIP is in the user list but no receipt records the previous state; inspect actual state before retrying.' }
+      & $starter
+      return 'Rust keyboard is already in the list; the server is running.'
     }
-    New-Item -ItemType Directory -Path $dataRoot -Force | Out-Null; $before | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $beforePath -Encoding UTF8
+    if (!$receipt) {
+      New-Item -ItemType Directory -Path $dataRoot -Force | Out-Null; $before | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $beforePath -Encoding UTF8
+    }
     & $starter
     if (![WeaselRustLab.Input]::InstallLayoutOrTip($apiTip, 0)) { throw 'Windows did not add the Rust keyboard.' }
     $after = Read-InputState
@@ -63,10 +69,7 @@ switch ($Action) {
     'Rust keyboard was added; the previous keyboard order and default are unchanged.'
   }
   'Persist' {
-    $before = Get-Content -LiteralPath $beforePath -Raw | ConvertFrom-Json
-    $after = Read-InputState
-    if (!(Has-Tip $after)) { throw 'Rust TIP is not enabled for this user.' }
-    Confirm-Originals $before $after
+    if (!(Has-Tip (Read-InputState))) { throw 'Rust TIP is not enabled for this user.' }
     $current = (Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName
     if ($current -and $current -cne $runValue) { throw 'Another startup entry already uses this name.' }
     Set-ItemProperty -LiteralPath $runKey -Name $runName -Value $runValue
