@@ -12,7 +12,8 @@ $dest = Join-Path ${env:ProgramW6432} 'WeaselRustLab'
 $backup = Join-Path $dest ('rollback-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $log = Join-Path $package 'machine-update.log'
 $updatable = @('x64\weasel_rust_tip.dll', 'x86\weasel_rust_tip.dll',
-    'weasel-native-server.exe', 'weasel-native-register.exe', 'start-rust-server.ps1')
+    'weasel-native-server.exe', 'weasel-native-register.exe', 'start-rust-server.ps1',
+    'enable-rust-user.ps1', 'uninstall-weasel-rust.ps1')
 $files = $updatable + @('.weasel-rust-registration', 'rime.dll')
 $next = Get-Content -LiteralPath (Join-Path $package 'install-manifest.json') -Raw | ConvertFrom-Json
 $previous = Get-Content -LiteralPath $PreviousManifest -Raw | ConvertFrom-Json
@@ -28,7 +29,10 @@ try {
   foreach ($name in $files) {
     $entry = $next | Where-Object Path -eq $name
     Confirm-File (Join-Path $package $name) $entry $name
-    Confirm-File (Join-Path $dest $name) ($previous | Where-Object Path -eq $name) $name
+    # A file this release adds has no installed copy and no previous hash yet.
+    if (($previous | Where-Object Path -eq $name).Hash) {
+      Confirm-File (Join-Path $dest $name) ($previous | Where-Object Path -eq $name) $name
+    }
     if ($name -notin $replacements) { Confirm-File (Join-Path $dest $name) $entry $name }
     if (Test-Path -LiteralPath (Join-Path $dest "$name.update-new")) {
       throw "A previous update left a staged file: $name"
@@ -43,7 +47,7 @@ try {
     }
     foreach ($name in $replacements) {
       $current = Join-Path $dest $name
-      Move-Item -LiteralPath $current -Destination (Join-Path $backup $name)
+      if (Test-Path -LiteralPath $current) { Move-Item -LiteralPath $current -Destination (Join-Path $backup $name) }
       $saved.Add($name)
       Move-Item -LiteralPath (Join-Path $dest "$name.update-new") -Destination $current
     }
@@ -61,7 +65,7 @@ try {
       if (Test-Path -LiteralPath $current) {
         Move-Item -LiteralPath $current -Destination (Join-Path $backup "$name.failed")
       }
-      Move-Item -LiteralPath (Join-Path $backup $name) -Destination $current
+      if (Test-Path -LiteralPath (Join-Path $backup $name)) { Move-Item -LiteralPath (Join-Path $backup $name) -Destination $current }
     }
     foreach ($name in $replacements) {
       $staged = Join-Path $dest "$name.update-new"

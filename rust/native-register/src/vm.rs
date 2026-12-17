@@ -156,6 +156,15 @@ pub(crate) fn change(action: Action) -> Result<(), Box<dyn std::error::Error>> {
                 machine.delete_subkey_with_flags(format!("{class}\\{SERVER_KEY}"), view)?;
                 machine.delete_subkey_with_flags(&class, view)?;
             }
+            // Register refuses while this key exists in either hive, so a reinstall needs it gone.
+            // TSF may leave an empty one (or Windows a per-user one) behind.
+            let tip = format!(r"SOFTWARE\Microsoft\CTF\TIP\{{{CLSID:?}}}");
+            for hive in [&machine, &RegKey::predef(HKEY_CURRENT_USER)] {
+                match hive.delete_subkey_all(&tip) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    result => result?,
+                }
+            }
             println!("Unregistered {PROFILE_NAME}. Package files and Rime data remain in place.");
         }
         Action::SetTraySupport(enabled) => {

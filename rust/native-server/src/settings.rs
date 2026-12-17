@@ -26,9 +26,9 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CreateDialogParamW, GetDlgCtrlID, DLGPROC, DialogBoxParamW, EndDialog, GWLP_USERDATA,
-    GetClientRect, GetDlgItem, GetWindowLongPtrW, GetWindowRect, HWND_TOP, IDCANCEL, IDOK,
-    LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    MessageBoxW,
+    GetClientRect, GetDlgItem, GetParent, GetWindowLongPtrW, GetWindowRect, HWND_TOP, IDCANCEL, IDOK, IDYES,
+    LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_SETFOREGROUND, MB_YESNO, MessageBoxW,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
     WM_CTLCOLORDLG, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETMINMAXINFO,
@@ -61,13 +61,15 @@ const PREVIEW_HINT: i32 = 4104;
 const AUTO_UPDATE: i32 = 2106;
 const UPDATE_TEXT: i32 = 2301;
 const UPDATE_PROGRESS: i32 = 2318;
+const UNINSTALL: i32 = 2109;
 /// A status older than this is a finished or abandoned run, so the page shows its default text again.
 const UPDATE_STATUS_FRESH: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// Hairline dividers drawn as 1-unit-high statics filled with the separator color.
 const DIVIDERS: std::ops::RangeInclusive<i32> = 2401..=2405;
 /// Descriptions and hints shown in the secondary text color.
-const SECONDARY_TEXT: [i32; 9] = [
+const SECONDARY_TEXT: [i32; 10] = [
     2315,
+    2317,
     2301,
     2302,
     2303,
@@ -77,9 +79,13 @@ const SECONDARY_TEXT: [i32; 9] = [
     HOTKEYS,
     PREVIEW_HINT,
 ];
-const MAINTENANCE_BUTTONS: [i32; 7] = [2101, 2102, 2103, 2104, 2105, 2107, 2108];
+const MAINTENANCE_BUTTONS: [i32; 8] = [2101, 2102, 2103, 2104, 2105, 2107, 2108, UNINSTALL];
 const CHECKED_IMAGE: u32 = 2 << 12;
 const UNCHECKED_IMAGE: u32 = 1 << 12;
+/// ERROR_SUCCESS_REBOOT_REQUIRED: uninstall-weasel-rust.ps1 removed everything but files programs still use.
+const RESTART_NEEDED: i32 = 3010;
+/// ERROR_CANCELLED: the Windows permission prompt was declined.
+const CANCELLED: i32 = 1223;
 const PAGE_NAMES: [&str; 3] = ["輸入方案", "外觀", "維護"];
 
 // Windows 11 Settings colors: a light gray window behind white page cards.
@@ -653,7 +659,7 @@ unsafe extern "system" fn maintenance_proc(
                 .collect();
             rules.extend(
                 DIVIDERS
-                    .take(4)
+                    .take(5)
                     .map(|id| Rule::new(id, [Start, End], [Start, Start])),
             );
             rules.push(Rule::new(UPDATE_PROGRESS, [Start, End], [Start, Start]));
@@ -688,6 +694,10 @@ unsafe extern "system" fn maintenance_proc(
         }
         WM_COMMAND if (wparam >> 16) as u32 == BN_CLICKED => {
             let id = (wparam & 0xffff) as i32;
+            if id == UNINSTALL {
+                uninstall(hwnd);
+                return 1;
+            }
             let Some(&(_, argument)) = MAINTENANCE_ACTIONS.iter().find(|(action, _)| *action == id)
             else {
                 return 0;
@@ -707,6 +717,82 @@ unsafe extern "system" fn maintenance_proc(
         _ => return 0,
     }
     1
+}
+
+/// 移除輸入法: asks first, then runs uninstall-weasel-rust.ps1 from the program folder and reports how it ended.
+/// The window stays hidden meanwhile; the script asks for the administrator permission itself.
+fn uninstall(page: HWND) {
+    let data = std::env::var("LOCALAPPDATA").map_or_else(
+        |_| "%LOCALAPPDATA%\\WeaselRustLab".to_owned(),
+        |base| format!("{base}\\WeaselRustLab"),
+    );
+    let question = wide(&format!(
+        "要從這台電腦移除小狼毫 Rust 嗎？\n\n\
+         會移除：\n\
+         ．Windows 輸入法清單中的「小狼毫 Rust」鍵盤與輸入法註冊\n\
+         ．開機啟動項目與自動更新\n\
+         ．程式檔（C:\\Program Files\\WeaselRustLab）\n\n\
+         會保留：\n\
+         ．你的詞庫與設定（{data}）\n\n\
+         過程中會跳出一次 Windows 權限確認。"
+    ));
+    let asked = unsafe {
+        MessageBoxW(
+            page,
+            question.as_ptr(),
+            w!("移除小狼毫 Rust"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    if asked != IDYES {
+        return;
+    }
+    let host = unsafe { GetParent(page) };
+    unsafe { ShowWindow(host, SW_HIDE) };
+    let (icon, text) = match run_uninstall() {
+        Ok(0) => (MB_ICONINFORMATION, "已移除小狼毫 Rust。".to_owned()),
+        Ok(RESTART_NEEDED) => (
+            MB_ICONINFORMATION,
+            "已移除小狼毫 Rust。仍被其他程式使用的檔案，會在重新啟動電腦後自動清除。".to_owned(),
+        ),
+        Ok(CANCELLED) => (
+            MB_ICONWARNING,
+            "已取消：沒有取得系統管理員權限。輸入法鍵盤與開機啟動項目已先移除，再按一次「移除…」即可完成。".to_owned(),
+        ),
+        Ok(code) => (
+            MB_ICONWARNING,
+            format!(
+                "移除沒有完成（結束代碼 {code}）。詳細記錄在 {data}\\logs\\uninstall.log。\n\n\
+                 可以先到 Windows 設定的「時間與語言 > 語言與地區」移除「小狼毫 Rust」鍵盤，再重試一次。"
+            ),
+        ),
+        Err(error) => (MB_ICONWARNING, format!("無法完成操作：{error}")),
+    };
+    let text = wide(&text);
+    unsafe {
+        MessageBoxW(ptr::null_mut(), text.as_ptr(), w!("移除小狼毫 Rust"), MB_OK | icon | MB_SETFOREGROUND)
+    };
+    if icon == MB_ICONINFORMATION {
+        unsafe { EndDialog(host, IDCANCEL as isize) };
+    } else {
+        unsafe { ShowWindow(host, SW_SHOW) };
+    }
+}
+
+/// Waits for the script and returns its exit code.
+fn run_uninstall() -> io::Result<i32> {
+    let script = std::env::current_exe()?.with_file_name("uninstall-weasel-rust.ps1");
+    std::fs::metadata(&script)?;
+    crate::control::info("正在移除小狼毫 Rust，完成後會再通知。");
+    let powershell = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_default())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    std::process::Command::new(powershell)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()?
+        .code()
+        .ok_or_else(|| io::Error::other("the removal was stopped"))
 }
 
 /// Mirrors installer\auto-update.ps1's progress next to the 檢查新版本 button.

@@ -20,8 +20,13 @@ $images = @('.weasel-rust-registration', 'x64\weasel_rust_tip.dll', 'x86\weasel_
 New-Item -ItemType Directory -Path $Output, (Join-Path $Output 'x64'), (Join-Path $Output 'x86') | Out-Null
 foreach ($name in $images) { Copy-Item -LiteralPath (Join-Path $Release $name) -Destination (Join-Path $Output $name) }
 Copy-Item -LiteralPath $RimeDll -Destination (Join-Path $Output 'rime.dll')
-Copy-Item -LiteralPath (Join-Path $source 'installer\start-rust-server.ps1') -Destination (Join-Path $Output 'start-rust-server.ps1')
-$files = $images + @('rime.dll', 'start-rust-server.ps1')
+# The scripts beside the program: start-rust-server.ps1 starts the server, and the settings window's remove button
+# runs uninstall-weasel-rust.ps1, which uses enable-rust-user.ps1 to undo the user's part.
+$scripts = @('start-rust-server.ps1', 'enable-rust-user.ps1', 'uninstall-weasel-rust.ps1')
+foreach ($name in $scripts) {
+  Copy-Item -LiteralPath (Join-Path $source "installer\$name") -Destination (Join-Path $Output $name)
+}
+$files = $images + @('rime.dll') + $scripts
 $manifest = @(foreach ($name in $files) {
   [pscustomobject]@{ Path = $name; Hash = (Get-FileHash -LiteralPath (Join-Path $Output $name)).Hash }
 })
