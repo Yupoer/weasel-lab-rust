@@ -4,9 +4,11 @@
 # PowerShell of the signed-in user:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File uninstall-weasel-rust.ps1
 # 1. User step: startup entry, sign-in task and keyboard entry (enable-rust-user.ps1 -Action Undo), stops the server.
-# 2. Machine step (-Machine, one UAC prompt): auto-update tasks and clone, TIP registration, Program Files folder.
-# The dictionaries and settings under %LOCALAPPDATA%\WeaselRustLab are kept; this log goes to its logs folder.
-# Exit code: 0 removed, 3010 removed but a restart finishes deleting files that programs still have loaded, else failed.
+# 2. Machine step (-Machine, one UAC prompt): auto-update tasks, TIP registration, Program Files folder.
+# Everything under %LOCALAPPDATA%\WeaselRustLab is kept: dictionaries, settings, logs (this script's log goes there)
+# and the auto-update clone, which an elevated recursive delete must not follow out of a user-writable folder.
+# Exit code: 0 removed, 3010 removed but a restart finishes deleting files that programs still have loaded,
+# 1223 the permission prompt was declined, else failed.
 param([switch]$Machine)
 $ErrorActionPreference = 'Stop'
 $program = Join-Path ${env:ProgramW6432} 'WeaselRustLab'
@@ -27,12 +29,17 @@ try {
     # receipt is gone; by then the keyboard is removed. unregister-vm below refuses while the keyboard is still enabled.
     try { & (Join-Path $PSScriptRoot 'enable-rust-user.ps1') -Action Undo | ForEach-Object { Write-Log $_ } }
     catch { Write-Log "Undo: $($_.Exception.Message)" }
-    # The receipt describes the list before the first install; a later install records a fresh one.
-    Remove-Item -LiteralPath (Join-Path $userRoot 'user-input-before.json') -ErrorAction SilentlyContinue
     Start-Process -FilePath (Join-Path $program 'weasel-native-server.exe') -ArgumentList '--exit' -WindowStyle Hidden -Wait
-    $elevated = Start-Process -FilePath $ps -Verb RunAs -Wait -PassThru -ArgumentList @(
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Machine')
+    try {
+      $elevated = Start-Process -FilePath $ps -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Machine')
+    } catch {
+      Write-Log "elevation: $($_.Exception.Message)"
+      exit 1223 # ERROR_CANCELLED: the permission prompt was declined; running this again finishes the removal
+    }
     Write-Log "machine step exit $($elevated.ExitCode)"
+    # The receipt describes the list before the first install; a later install records a fresh one.
+    if ($elevated.ExitCode -in 0, 3010) { Remove-Item -LiteralPath (Join-Path $userRoot 'user-input-before.json') -ErrorAction SilentlyContinue }
     exit $elevated.ExitCode
   }
 
@@ -42,8 +49,6 @@ try {
   foreach ($name in 'WeaselRustAutoUpdate', 'WeaselRustRestart') {
     Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
   }
-  # The clone and packages auto-update built; only administrators can change it.
-  Remove-Item -LiteralPath (Join-Path $userRoot 'auto-update') -Recurse -Force -ErrorAction SilentlyContinue
   # A first attempt that stopped after unregistering must not block the retry.
   if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Classes\CLSID\{60D6A742-DE98-458D-979A-DCEFF2207B8D}') {
     $unregister = cmd.exe /c ("`"" + (Join-Path $program 'weasel-native-register.exe') + "`" unregister-vm 2>&1")
