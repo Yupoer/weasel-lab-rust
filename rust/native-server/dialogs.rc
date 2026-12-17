@@ -69,7 +69,7 @@ BEGIN
     PUSHBUTTON      "同步",2104,192,99,64,14
     LTEXT           "",2403,16,126,240,1
     LTEXT           "使用者詞庫",2313,16,135,150,10
-    LTEXT           "匯出或匯入詞庫快照與文字碼表",2304,16,148,170,10
+    LTEXT           "匯出全部詞庫，搬到另一台電腦",2304,16,148,170,10
     PUSHBUTTON      "管理…",2105,192,140,64,14
     LTEXT           "",2404,16,167,240,1
     LTEXT           "資料夾",2314,16,183,80,10
@@ -80,17 +80,18 @@ BEGIN
 
 END
 
-IDD_DICT_MANAGEMENT DIALOGEX 0, 0, 316, 185
-STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
-CAPTION "【小狼毫】使用者詞庫管理"
-FONT 9, "MS Shell Dlg", 400, 0, 0x1
+IDD_DICT_MANAGEMENT DIALOGEX 0, 0, 316, 196
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
+CAPTION "小狼毫 Rust 使用者詞庫"
+FONT 9, "Microsoft JhengHei UI", 400, 0, 0x1
 BEGIN
-    LTEXT           "使用者詞庫清單：",IDC_STATIC1,7,7,57,8
-    LISTBOX         IDC_USER_DICT_LIST,7,23,108,155,LBS_SORT | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "若要把含有輸入習慣的使用者詞庫搬到另一台裝有 Rime 的電腦，請在左側選取詞庫，按「匯出詞庫快照」，把快照檔複製到另一台電腦後按「匯入詞庫快照」。快照檔中的詞條會合併到對應的詞庫。",4101,128,23,181,45
-    PUSHBUTTON      "匯出詞庫快照",IDC_BACKUP,128,73,84,14
-    PUSHBUTTON      "匯入詞庫快照",IDC_RESTORE,225,73,84,14
-    LTEXT           "「匯出文字碼表」是給輸入方案作者用的功能，會把使用期間新造的詞以 Rime 碼表格式匯出，方便檢視和編輯。「匯入文字碼表」可把其他來源的詞庫整理成 TSV 格式後匯入 Rime。要在 Rime 輸入法之間轉移資料，請使用詞庫快照。",4102,128,98,181,44
-    PUSHBUTTON      "匯出文字碼表",IDC_EXPORT,128,148,84,14
-    PUSHBUTTON      "匯入文字碼表",IDC_IMPORT,225,148,84,14
+    LTEXT           "搬到另一台電腦",4103,7,7,302,10
+    LTEXT           "把這台電腦的所有使用者詞庫（記住的詞和選字習慣）存成一個檔案。到另一台電腦開啟這個視窗，按「匯入詞庫檔」選這個檔案就完成搬移。匯入是合併，不會刪掉原有的詞；舊的 .userdb.txt 詞庫快照也能直接匯入。",4101,7,19,302,27
+    PUSHBUTTON      "匯出全部詞庫…",IDC_BACKUP,7,49,96,14
+    PUSHBUTTON      "匯入詞庫檔…",IDC_RESTORE,109,49,96,14
+    LTEXT           "進階：單一詞庫的文字碼表",4104,7,76,302,10
+    LTEXT           "文字碼表是一個詞庫的詞條清單（TSV 文字檔），給想檢視、編輯詞條或從其他來源加詞的人使用，不含選字習慣。要搬到另一台電腦，請用上面的按鈕。",4102,7,88,302,27
+    LISTBOX         IDC_USER_DICT_LIST,7,118,150,71,LBS_SORT | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON      "匯出文字碼表…",IDC_EXPORT,163,118,84,14
+    PUSHBUTTON      "匯入文字碼表…",IDC_IMPORT,163,136,84,14
 END

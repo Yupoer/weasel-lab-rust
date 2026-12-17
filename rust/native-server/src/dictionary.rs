@@ -19,6 +19,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const SNAPSHOT_EXTENSION: &str = ".userdb.txt";
+/// librime starts every user dictionary snapshot with this line.
+const SNAPSHOT_HEADER: &str = "# Rime user dictionary";
 const DATABASE_EXTENSION: &str = ".userdb";
 
 pub(crate) fn execute(
@@ -250,6 +252,24 @@ fn snapshot_name(snapshot: &str) -> io::Result<Name<'_>> {
         name.rsplit_once(DATABASE_EXTENSION)
             .map_or(name, |(name, _)| name),
     )
+}
+
+/// Splits a file of user dictionary snapshots, written one after another as 匯出全部詞庫 does,
+/// at each snapshot header. A single snapshot is such a file too.
+fn split_snapshots(text: &str) -> Vec<&str> {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim_end() == SNAPSHOT_HEADER {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    starts
+        .iter()
+        .zip(starts.iter().skip(1).chain([&text.len()]))
+        .map(|(&start, &end)| &text[start..end])
+        .collect()
 }
 
 fn check_database(config: &data::Config, name: &str, must_exist: bool) -> io::Result<()> {
