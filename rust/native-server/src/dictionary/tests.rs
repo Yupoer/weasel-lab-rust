@@ -129,3 +129,20 @@ fn dictionary_round_trip_stays_in_the_rust_stage() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_bundle_splits_into_its_dictionaries() -> io::Result<()> {
+    let first = "# Rime user dictionary\r\n#@/db_name\tbo_mixin\r\n#@/db_type\tuserdb\r\nni3 \t你\tc=1 d=1 t=1\r\n";
+    let second = "# Rime user dictionary\r\n#@/db_name\tjpnin1\r\n#@/db_type\tuserdb\r\nka \tか\tc=1 d=1 t=1\r\n";
+    let bundle = format!("{first}{second}");
+    let parts = split_snapshots(&bundle);
+    assert_eq!(parts, [first, second]);
+    let names: Vec<_> = parts
+        .iter()
+        .map(|part| snapshot_name(part).map(|name| name.0))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(names, ["bo_mixin", "jpnin1"]);
+    assert_eq!(split_snapshots(first), [first], "a single snapshot imports as is");
+    assert!(split_snapshots("ni3\t你\n").is_empty(), "a text table is not a bundle");
+    Ok(())
+}
