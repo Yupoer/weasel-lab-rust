@@ -22,7 +22,7 @@ WizardStyle=modern
 
 [Messages]
 WelcomeLabel2=這會在這台電腦安裝 [name/ver]，並加入 Win+空白鍵的輸入法清單。已經安裝過時會更新並修復，不會動到你的詞庫與設定。%n%n安裝約需一到兩分鐘，中途會跳出一次 Windows 權限確認。第一次安裝需要下載台灣語言模型（約 444 MB），請保持網路連線。
-FinishedLabel=安裝完成。按 Win+空白鍵，選擇「小狼毫 Rust」輸入法即可使用，不需要登出。已經開啟的程式如果沒有出現這個輸入法，重新開啟該程式即可。
+FinishedLabel=安裝完成。按 Win+空白鍵，選擇「小狼毫 Rust」輸入法即可使用，不需要登出。已經開啟的程式如果沒有出現這個輸入法，重新開啟該程式即可。%n%n要移除時，開啟小狼毫 Rust 設定的「維護」頁，按「移除輸入法」。
 
 [Files]
 Source: "{#Source}\*"; DestDir: "{tmp}\payload"; Flags: dontcopy recursesubdirs
