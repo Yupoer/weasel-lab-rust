@@ -4,13 +4,13 @@ use std::os::windows::process::CommandExt;
 use std::{io, ptr};
 
 use weasel_native_protocol::PanelColors;
-use weasel_rime_engine::settings::{Settings, SettingsDeployment};
+use weasel_rime_engine::settings::{Schema, Settings, SettingsDeployment};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_3DLIGHT, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER, DT_LEFT,
     DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FW_SEMIBOLD, FillRect, FillRgn, FrameRgn,
-    GetStockObject, GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect, MapWindowPoints, SetBkMode, SetTextColor,
-    SetWindowRgn, TRANSPARENT, WHITE_BRUSH,
+    GetStockObject, GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect, MapWindowPoints, OPAQUE,
+    SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, WHITE_BRUSH,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -27,7 +27,8 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CreateDialogParamW, GetDlgCtrlID, DLGPROC, DialogBoxParamW, EndDialog, GWLP_USERDATA,
     GetClientRect, GetDlgItem, GetWindowLongPtrW, GetWindowRect, HWND_TOP, IDCANCEL, IDOK,
-    LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, MB_ICONWARNING, MB_OK, MessageBoxW,
+    LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MessageBoxW,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
     WM_CTLCOLORDLG, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETMINMAXINFO,
@@ -48,6 +49,7 @@ const MAINTENANCE: usize = 201;
 const NAVIGATION: i32 = 2000;
 const TITLE: i32 = 2001;
 const PAGE_AREA: i32 = 2002;
+const DEFAULTS: i32 = 2003;
 const SCHEMAS: i32 = 1000;
 const SCHEMA_DESCRIPTION: i32 = 1001;
 const HOTKEYS: i32 = 1003;
@@ -77,6 +79,7 @@ const SECONDARY_TEXT: [i32; 9] = [
 ];
 const MAINTENANCE_BUTTONS: [i32; 7] = [2101, 2102, 2103, 2104, 2105, 2107, 2108];
 const CHECKED_IMAGE: u32 = 2 << 12;
+const UNCHECKED_IMAGE: u32 = 1 << 12;
 const PAGE_NAMES: [&str; 3] = ["輸入方案", "外觀", "維護"];
 
 // Windows 11 Settings colors: a light gray window behind white page cards.
@@ -210,7 +213,14 @@ fn card(hdc: WPARAM, control: LPARAM) -> isize {
         if DIVIDERS.contains(&id) {
             return GetSysColorBrush(COLOR_3DLIGHT) as isize;
         }
-        SetBkMode(hdc as HDC, TRANSPARENT as _);
+        // The scrolling description repaints only the lines it scrolls in, so its text needs
+        // an opaque background.
+        if id == SCHEMA_DESCRIPTION {
+            SetBkMode(hdc as HDC, OPAQUE as _);
+            SetBkColor(hdc as HDC, 0x00FFFFFF);
+        } else {
+            SetBkMode(hdc as HDC, TRANSPARENT as _);
+        }
         SetTextColor(
             hdc as HDC,
             if SECONDARY_TEXT.contains(&id) { SECONDARY } else { TEXT },
@@ -391,6 +401,54 @@ impl Host<'_> {
             Some(unsafe { IsDlgButtonChecked(self.pages[2], AUTO_UPDATE) } == BST_CHECKED);
         true
     }
+
+    /// Sets every page to what a fresh installation uses. Nothing is saved until 確定.
+    fn apply_defaults(&mut self, hwnd: HWND) {
+        let settings = self.switcher.settings;
+        let defaults = match settings.defaults() {
+            Ok(defaults) => defaults,
+            Err(error) => {
+                let text = wide(&format!("無法讀取預設值：{error}"));
+                unsafe {
+                    MessageBoxW(hwnd, text.as_ptr(), w!("小狼毫 Rust"), MB_OK | MB_ICONWARNING)
+                };
+                return;
+            }
+        };
+        let list = unsafe { GetDlgItem(self.pages[0], SCHEMAS) };
+        for (index, &on) in defaults.schemas.iter().enumerate() {
+            let item = LVITEMW {
+                state: if on { CHECKED_IMAGE } else { UNCHECKED_IMAGE },
+                stateMask: LVIS_STATEIMAGEMASK,
+                ..Default::default()
+            };
+            unsafe { SendMessageW(list, LVM_SETITEMSTATE, index, (&item as *const LVITEMW) as LPARAM) };
+        }
+        let appearance = self.pages[1];
+        if let Some(index) = defaults.color_scheme {
+            unsafe { SendDlgItemMessageW(appearance, COLOR_SCHEME, LB_SETCURSEL, index, 0) };
+        }
+        let inline = if defaults.inline_preedit { BST_CHECKED } else { BST_UNCHECKED };
+        unsafe { CheckDlgButton(appearance, INLINE_PREEDIT, inline) };
+        self.appearance.inline_touched = true;
+        self.appearance.update_palette(appearance);
+
+        let schemas: Vec<_> = settings
+            .schemas
+            .iter()
+            .zip(&defaults.schemas)
+            .filter_map(|(schema, &on)| on.then_some(schema.choice.name.as_str()))
+            .collect();
+        let color = defaults
+            .color_scheme
+            .map_or("未指定", |index| settings.schemes[index].name.as_str());
+        let summary = wide(&format!(
+            "已套用預設值。按「確定」儲存，按「取消」放棄。\n\n輸入方案：{}\n配色：{color}\n行內組字：{}",
+            schemas.join("、"),
+            if defaults.inline_preedit { "開啟" } else { "關閉" },
+        ));
+        unsafe { MessageBoxW(hwnd, summary.as_ptr(), w!("小狼毫 Rust"), MB_OK | MB_ICONINFORMATION) };
+    }
 }
 
 /// Draws one row of a single-choice list (the navigation, the color schemes): the selected row
@@ -452,6 +510,7 @@ unsafe extern "system" fn host_proc(
                 Rule::new(NAVIGATION, [Start, Start], [Start, End]),
                 Rule::new(TITLE, [Start, End], [Start, Start]),
                 Rule::new(PAGE_AREA, [Start, End], [Start, End]),
+                Rule::new(DEFAULTS, [Start, Start], [End, End]),
                 Rule::new(IDOK, [End, End], [End, End]),
                 Rule::new(IDCANCEL, [End, End], [End, End]),
             ];
@@ -513,6 +572,11 @@ unsafe extern "system" fn host_proc(
             IDOK => {
                 if state.is_some_and(|state| state.accept(hwnd)) {
                     unsafe { EndDialog(hwnd, IDOK as isize) };
+                }
+            }
+            DEFAULTS => {
+                if let Some(state) = state {
+                    state.apply_defaults(hwnd);
                 }
             }
             NAVIGATION if (wparam >> 16) as u32 == LBN_SELCHANGE => {
@@ -723,7 +787,7 @@ unsafe extern "system" fn switcher_proc(
                         &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Switcher<'_>)
                     };
                     if let Some(schema) = state.settings.schemas.get(event.iItem as usize) {
-                        let details = wide(&schema.details);
+                        let details = wide(&describe(schema, &hotkey_text(state.settings)));
                         unsafe { SetDlgItemTextW(hwnd, SCHEMA_DESCRIPTION, details.as_ptr()) };
                     }
                 }
@@ -798,16 +862,78 @@ fn populate_switcher(hwnd: HWND, settings: &Settings) -> io::Result<()> {
         }
     }
     fill_schema_column(list);
-    // librime names keys the X11 way ("Control+grave, F4"); show them as people type them.
-    let hotkeys = wide(
-        &settings
-            .hotkeys
-            .replace("Control", "Ctrl")
-            .replace("grave", "`")
-            .replace(", ", "、"),
-    );
-    unsafe { SetDlgItemTextW(hwnd, HOTKEYS, hotkeys.as_ptr()) };
+    let hotkeys = wide(&hotkey_text(settings));
+    unsafe {
+        SetDlgItemTextW(hwnd, HOTKEYS, hotkeys.as_ptr());
+        SetDlgItemTextW(hwnd, SCHEMA_DESCRIPTION, w!("選取一個輸入方案以查看說明"));
+    }
     Ok(())
+}
+
+/// librime names keys the X11 way ("Control+grave, F4"); show them as people type them.
+fn hotkey_text(settings: &Settings) -> String {
+    settings
+        .hotkeys
+        .replace("Control", "Ctrl")
+        .replace("grave", "`")
+        .replace(", ", "、")
+}
+
+/// The schema's own description, then how to use what its deployed settings declare.
+fn describe(schema: &Schema, hotkeys: &str) -> String {
+    let mut text = schema.details.trim_end().to_owned();
+    if !schema.prefixes.is_empty() {
+        text.push_str(
+            "\n\n【前綴與結束鍵】\n\
+             前綴是打在最前面的鍵：先打前綴，後面的按鍵就改查另一套字典，組字區會出現下表的模式名稱，\
+             有的模式還會在候選列出用法。\n\
+             結束鍵寫在「…」後面：按下後，接著打的字回到本方案。沒有結束鍵的模式，打完直接選字。\n",
+        );
+        for prefix in &schema.prefixes {
+            text.push_str(&format!("\n「{}」", prefix.keys));
+            if let Some(suffix) = &prefix.suffix {
+                text.push_str(&format!(" … 「{suffix}」"));
+            }
+            if let Some(name) = &prefix.name {
+                text.push_str(&format!("　{name}"));
+            }
+        }
+        let phonetic = schema
+            .prefixes
+            .iter()
+            .find(|prefix| prefix.name.as_deref().is_some_and(|name| name.contains("注音文")));
+        if let Some(prefix) = phonetic {
+            text.push_str(&format!(
+                "\n\n【注音文】\n先打「{}」，再照平常打注音的按鍵輸入，候選就是注音符號本身（例如 ㄅㄆㄇ），不會轉成國字。",
+                prefix.keys
+            ));
+            if let Some(suffix) = &prefix.suffix {
+                text.push_str(&format!("按結束鍵「{suffix}」後，可以接著打中文。"));
+            }
+        }
+    }
+    // Schemas that mix languages, such as 洋蔥 mix-in, list in their name which key after a
+    // spelling gives which script, such as 〔拉日 ˇ ˋ 韓〕.
+    let legend = schema
+        .choice
+        .name
+        .split_once('〔')
+        .and_then(|(_, rest)| rest.split_once('〕'))
+        .map(|(legend, _)| legend.trim());
+    if let Some(legend) = legend.filter(|legend| !legend.is_empty()) {
+        text.push_str(&format!(
+            "\n\n【聲調尾綴】\n這個方案可以直接打外語：用同一組按鍵照外語的拼字打（例如英文、日文羅馬字），最後補一個尾綴鍵，\
+             候選就會出現拉丁字母、假名或韓文。哪個鍵出哪種文字，看方案名稱的〔{legend}〕，細節見最上面的作者說明。"
+        ));
+    }
+    if !schema.switches.is_empty() {
+        let switches: Vec<_> = schema.switches.iter().map(|states| states.join("／")).collect();
+        text.push_str(&format!(
+            "\n\n【方案選單】\n按 {hotkeys} 開啟，可以切換輸入方案，以及：{}。",
+            switches.join("、")
+        ));
+    }
+    text.replace('\n', "\r\n")
 }
 
 struct Appearance<'a> {

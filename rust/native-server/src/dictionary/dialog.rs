@@ -1,11 +1,11 @@
-use super::invalid;
+use super::{StagedFile, invalid, split_snapshots};
 use crate::layout::{
     Edge::{End, Half, Start},
     Layout, Rule,
 };
 use crate::{control, data};
 use std::cell::OnceCell;
-use std::io;
+use std::{fs, io};
 use std::path::Path;
 use weasel_native_protocol::{ControlAction, ControlResult, DictionaryAction};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, DialogBoxParamW, EndDialog, GWLP_USERDATA, GetDlgItem, GetWindowLongPtrW, IDCANCEL,
-    LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LBN_SELCHANGE,
+    LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LBN_SELCHANGE,
     MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SendDlgItemMessageW, SetWindowLongPtrW,
     WM_CLOSE, WM_COMMAND, WM_GETMINMAXINFO, WM_INITDIALOG, WM_SIZE,
 };
@@ -31,15 +31,17 @@ const EXPORT: i32 = 1010;
 const IMPORT: i32 = 1011;
 const SNAPSHOT_NOTE: i32 = 4101;
 const TSV_NOTE: i32 = 4102;
+const SNAPSHOT_TITLE: i32 = 4103;
+const TSV_TITLE: i32 = 4104;
 
 const RESIZE: &[Rule] = &[
+    Rule::new(SNAPSHOT_TITLE, [Start, End], [Start, Start]),
+    Rule::new(SNAPSHOT_NOTE, [Start, End], [Start, Start]),
+    Rule::new(TSV_TITLE, [Start, End], [Start, Start]),
+    Rule::new(TSV_NOTE, [Start, End], [Start, Start]),
     Rule::new(DICTIONARY_LIST, [Start, Half], [Start, End]),
-    Rule::new(SNAPSHOT_NOTE, [Half, End], [Start, Half]),
-    Rule::new(BACKUP, [Half, Half], [Half, Half]),
-    Rule::new(RESTORE, [End, End], [Half, Half]),
-    Rule::new(TSV_NOTE, [Half, End], [Half, End]),
-    Rule::new(EXPORT, [Half, Half], [End, End]),
-    Rule::new(IMPORT, [End, End], [End, End]),
+    Rule::new(EXPORT, [Half, Half], [Start, Start]),
+    Rule::new(IMPORT, [Half, Half], [Start, Start]),
 ];
 
 pub(crate) fn show(config: &data::Config) -> io::Result<()> {
@@ -157,8 +159,10 @@ fn populate(hwnd: HWND, names: &[String]) -> io::Result<()> {
 }
 
 fn update_buttons(hwnd: HWND) {
+    let count = unsafe { SendDlgItemMessageW(hwnd, DICTIONARY_LIST, LB_GETCOUNT, 0, 0) };
+    unsafe { EnableWindow(GetDlgItem(hwnd, BACKUP), i32::from(count > 0)) };
     let selected = unsafe { SendDlgItemMessageW(hwnd, DICTIONARY_LIST, LB_GETCURSEL, 0, 0) } >= 0;
-    for id in [BACKUP, EXPORT, IMPORT] {
+    for id in [EXPORT, IMPORT] {
         unsafe { EnableWindow(GetDlgItem(hwnd, id), i32::from(selected)) };
     }
 }
@@ -187,23 +191,71 @@ fn handle_action(hwnd: HWND, config: &data::Config, id: i32) -> io::Result<()> {
     let call = |action| control::call(config, ControlAction::Dictionary(action));
     match id {
         BACKUP => {
-            let dictionary = selection(hwnd)?;
-            let ControlResult::File(path) = call(DictionaryAction::Backup { dictionary })? else {
-                return Err(io::Error::other("未收到已匯出的快照路徑"));
+            let names = list(config)?;
+            let Some(path) = choose_file(hwnd, id, "小狼毫詞庫.txt")? else {
+                return Ok(());
             };
+            // The file is every dictionary's librime snapshot, one after another.
+            let mut bundle = String::new();
+            for dictionary in &names {
+                let ControlResult::File(snapshot) = call(DictionaryAction::Backup {
+                    dictionary: dictionary.clone(),
+                })?
+                else {
+                    return Err(io::Error::other("未收到已匯出的快照路徑"));
+                };
+                let text = fs::read_to_string(snapshot)?;
+                bundle.push_str(text.strip_prefix('\u{feff}').unwrap_or(&text));
+                if !bundle.ends_with('\n') {
+                    bundle.push_str("\r\n");
+                }
+            }
+            fs::write(&path, bundle)?;
+            alert(
+                hwnd,
+                &format!(
+                    "已把 {} 個詞庫（{}）匯出成一個檔案：\n{path}\n\n到另一台電腦按「匯入詞庫檔」選這個檔案即可。",
+                    names.len(),
+                    names.join("、")
+                ),
+                MB_ICONINFORMATION,
+            );
             reveal(Path::new(&path))?;
         }
         RESTORE => {
             let Some(path) = choose_file(hwnd, id, "")? else {
                 return Ok(());
             };
-            if !matches!(
-                call(DictionaryAction::Restore { path })?,
-                ControlResult::Done
-            ) {
-                return Err(io::Error::other("未確認快照匯入結果"));
+            let text = fs::read_to_string(&path)?;
+            let snapshots = split_snapshots(text.strip_prefix('\u{feff}').unwrap_or(&text));
+            if snapshots.is_empty() {
+                return Err(invalid(
+                    "這個檔案不是詞庫檔。請選「匯出全部詞庫」產生的檔案或 .userdb.txt 詞庫快照；文字碼表請用下方的「匯入文字碼表」。",
+                ));
             }
-            alert(hwnd, "已匯入詞庫快照。", MB_ICONINFORMATION);
+            for snapshot in &snapshots {
+                let stage = StagedFile::new(&config.user, "import.userdb.txt")?;
+                fs::write(&stage.0, snapshot)?;
+                let path = stage
+                    .0
+                    .to_str()
+                    .ok_or_else(|| invalid("無法使用詞庫暫存路徑"))?
+                    .to_owned();
+                if !matches!(
+                    call(DictionaryAction::Restore { path })?,
+                    ControlResult::Done
+                ) {
+                    return Err(io::Error::other("未確認詞庫匯入結果"));
+                }
+            }
+            alert(
+                hwnd,
+                &format!(
+                    "已匯入 {} 個詞庫。匯入是合併，原有的詞沒有被刪除。",
+                    snapshots.len()
+                ),
+                MB_ICONINFORMATION,
+            );
             populate(hwnd, &list(config)?)?;
         }
         EXPORT | IMPORT => {
@@ -246,6 +298,11 @@ fn handle_action(hwnd: HWND, config: &data::Config, id: i32) -> io::Result<()> {
 
 fn choose_file(hwnd: HWND, id: i32, suggested: &str) -> io::Result<Option<String>> {
     let (title, filter, extension) = match id {
+        BACKUP => (
+            w!("匯出全部詞庫"),
+            w!("小狼毫詞庫檔 (*.txt)\0*.txt\0"),
+            w!("txt"),
+        ),
         EXPORT => (
             w!("匯出文字碼表"),
             w!("文字碼表 (*.txt;*.tsv)\0*.txt;*.tsv\0"),
@@ -257,8 +314,8 @@ fn choose_file(hwnd: HWND, id: i32, suggested: &str) -> io::Result<Option<String
             w!("txt"),
         ),
         RESTORE => (
-            w!("匯入詞庫快照"),
-            w!("Rime 使用者詞庫快照 (*.userdb.txt)\0*.userdb.txt\0"),
+            w!("匯入詞庫檔"),
+            w!("小狼毫詞庫檔 (*.txt)\0*.txt\0"),
             std::ptr::null(),
         ),
         _ => unreachable!(),
@@ -279,7 +336,7 @@ fn choose_file(hwnd: HWND, id: i32, suggested: &str) -> io::Result<Option<String
             | OFN_NOCHANGEDIR
             | OFN_HIDEREADONLY
             | OFN_PATHMUSTEXIST
-            | if id == EXPORT {
+            | if matches!(id, BACKUP | EXPORT) {
                 OFN_OVERWRITEPROMPT
             } else {
                 OFN_FILEMUSTEXIST
@@ -287,7 +344,7 @@ fn choose_file(hwnd: HWND, id: i32, suggested: &str) -> io::Result<Option<String
         ..Default::default()
     };
     let selected = unsafe {
-        if id == EXPORT {
+        if matches!(id, BACKUP | EXPORT) {
             GetSaveFileNameW(&mut info)
         } else {
             GetOpenFileNameW(&mut info)
