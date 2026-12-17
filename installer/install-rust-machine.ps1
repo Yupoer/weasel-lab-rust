@@ -8,7 +8,8 @@ $source = (Resolve-Path -LiteralPath $PackageRoot).Path
 $dest = Join-Path ${env:ProgramW6432} 'WeaselRustLab'
 if (Test-Path -LiteralPath $dest) { throw "Existing destination; verify it before retrying: $dest" }
 $files = @('.weasel-rust-registration', 'x64\weasel_rust_tip.dll', 'x86\weasel_rust_tip.dll',
-    'weasel-native-server.exe', 'weasel-native-register.exe', 'rime.dll', 'start-rust-server.ps1')
+    'weasel-native-server.exe', 'weasel-native-register.exe', 'rime.dll', 'start-rust-server.ps1',
+    'enable-rust-user.ps1', 'uninstall-weasel-rust.ps1')
 $manifest = Get-Content -LiteralPath (Join-Path $source 'install-manifest.json') -Raw | ConvertFrom-Json
 function Test-Package([string]$directory) {
   foreach ($name in $files) {

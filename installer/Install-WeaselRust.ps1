@@ -50,7 +50,7 @@ if ($Step -in 'All', 'Machine') {
     # The installed files themselves are the previous manifest, the same as auto-update.ps1 builds it.
     $next = Get-Content -LiteralPath (Join-Path $package 'install-manifest.json') -Raw | ConvertFrom-Json
     $previous = @(foreach ($entry in $next) {
-      [pscustomobject]@{ Path = $entry.Path; Hash = (Get-FileHash -LiteralPath (Join-Path $dest $entry.Path)).Hash }
+      [pscustomobject]@{ Path = $entry.Path; Hash = (Get-FileHash -LiteralPath (Join-Path $dest $entry.Path) -ErrorAction SilentlyContinue).Hash }
     })
     if (@($next | Where-Object { $name = $_.Path; $_.Hash -ne ($previous | Where-Object Path -eq $name).Hash }).Count) {
       Write-Output 'Machine step: the installed files differ from this package; approve the UAC prompt.'
