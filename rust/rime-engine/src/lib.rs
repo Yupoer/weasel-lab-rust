@@ -178,6 +178,15 @@ impl Engine {
         }
         Some(Config { engine: self, raw })
     }
+
+    /// The deployed configuration of a schema.
+    pub fn schema_config(&self, id: &CStr) -> Option<Config<'_>> {
+        let mut raw = ffi::Config::default();
+        if unsafe { (self.api.schema_open)(id.as_ptr(), &mut raw) } == 0 {
+            return None;
+        }
+        Some(Config { engine: self, raw })
+    }
 }
 
 impl Drop for Engine {
@@ -285,14 +294,7 @@ impl Session<'_> {
     }
 
     pub fn schema_config(&self, id: &CStr) -> Option<Config<'_>> {
-        let mut raw = ffi::Config::default();
-        if unsafe { (self.engine.api.schema_open)(id.as_ptr(), &mut raw) } == 0 {
-            return None;
-        }
-        Some(Config {
-            engine: self.engine,
-            raw,
-        })
+        self.engine.schema_config(id)
     }
 
     pub fn is_ascii(&self) -> bool {

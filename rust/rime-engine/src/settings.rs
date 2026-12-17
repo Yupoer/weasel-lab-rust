@@ -25,11 +25,32 @@ pub struct Schema {
     pub choice: Choice,
     pub details: String,
     pub enabled: bool,
+    /// Keys that switch the rest of the input to another dictionary, as the schema's
+    /// translators declare them.
+    pub prefixes: Vec<Prefix>,
+    /// The states of each switch the schema menu offers, such as 中文 and 英文.
+    pub switches: Vec<Vec<String>>,
+}
+
+pub struct Prefix {
+    pub keys: String,
+    /// The key that ends the prefixed input and returns to the schema.
+    pub suffix: Option<String>,
+    /// What the composition shows after the prefix, such as 《注音文》.
+    pub name: Option<String>,
+}
+
+/// What a fresh installation uses: the shared data before any user customization.
+pub struct Defaults {
+    pub schemas: Vec<bool>,
+    pub color_scheme: Option<usize>,
+    pub inline_preedit: bool,
 }
 
 pub struct Settings {
     engine: Engine,
     levers: ffi::LeversApi,
+    shared: PathBuf,
     user: PathBuf,
     pub schemas: Vec<Schema>,
     pub hotkeys: String,
@@ -87,6 +108,11 @@ impl Settings {
             schemas.push(schema);
         }
         schemas.extend(available);
+        for schema in &mut schemas {
+            if let Some(mut config) = engine.schema_config(&CString::new(schema.choice.id.as_str())?) {
+                (schema.prefixes, schema.switches) = schema_usage(&mut config)?;
+            }
+        }
         let hotkeys = unsafe { (levers.get_hotkeys)(switcher.ptr.as_ptr()) };
         let hotkeys = if hotkeys.is_null() {
             String::new()
@@ -114,6 +140,7 @@ impl Settings {
         Ok(Self {
             engine,
             levers,
+            shared: shared.to_owned(),
             user: user.to_owned(),
             schemas,
             hotkeys,
@@ -121,6 +148,27 @@ impl Settings {
             color_scheme,
             inline_preedit,
             inline_choice,
+        })
+    }
+
+    pub fn defaults(&self) -> io::Result<Defaults> {
+        let listed = self
+            .engine
+            .read_schema_ids(&self.shared.join("default.yaml"), c"schema_list")?;
+        let path = self.shared.join("weasel.yaml");
+        let mut style = read_config(&self.engine, &path, fs::read(&path)?)?;
+        let color = style.get_string(c"style/color_scheme");
+        Ok(Defaults {
+            schemas: self
+                .schemas
+                .iter()
+                .map(|schema| listed.contains(&schema.choice.id))
+                .collect(),
+            color_scheme: self
+                .schemes
+                .iter()
+                .position(|scheme| Some(&scheme.id) == color.as_ref()),
+            inline_preedit: style.get_bool(c"style/inline_preedit").unwrap_or_default(),
         })
     }
 
@@ -348,6 +396,8 @@ impl<'a> LeverSettings<'a> {
                     choice: Choice { id, name },
                     details,
                     enabled: false,
+                    prefixes: Vec::new(),
+                    switches: Vec::new(),
                 })
             })
             .collect();
@@ -462,6 +512,36 @@ fn entries(config: &mut Config<'_>, key: &CStr, list: bool) -> io::Result<Option
     .collect();
     unsafe { (api.config_end)(&mut raw) };
     result.map(Some)
+}
+
+fn schema_usage(config: &mut Config<'_>) -> io::Result<(Vec<Prefix>, Vec<Vec<String>>)> {
+    let mut prefixes = Vec::new();
+    for component in config.get_list(c"engine/translators")? {
+        // A Lua component names its settings after its last @, like the built-in ones.
+        let Some((_, name)) = component.rsplit_once('@') else {
+            continue;
+        };
+        let mut get = |key: &str| -> io::Result<Option<String>> {
+            Ok(config
+                .get_string(&CString::new(format!("{name}/{key}"))?)
+                .filter(|value| !value.trim().is_empty()))
+        };
+        if let Some(keys) = get("prefix")? {
+            prefixes.push(Prefix {
+                keys,
+                suffix: get("suffix")?,
+                name: get("tips")?.map(|tips| tips.trim_end_matches(['▶', ' ']).to_owned()),
+            });
+        }
+    }
+    let mut switches = Vec::new();
+    for item in entries(config, c"switches", true)?.unwrap_or_default() {
+        let states = config.get_list(&CString::new(format!("switches/{item}/states"))?)?;
+        if !states.is_empty() {
+            switches.push(states);
+        }
+    }
+    Ok((prefixes, switches))
 }
 
 fn schema_ids(config: &mut Config<'_>, key: &CStr) -> io::Result<Vec<String>> {
