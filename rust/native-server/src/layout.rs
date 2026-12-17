@@ -4,7 +4,8 @@ use windows_sys::Win32::Graphics::Gdi::MapWindowPoints;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClientRect, GetDlgItem,
-    GetWindowRect, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, WM_GETMINMAXINFO, WM_SIZE,
+    GetWindowRect, MINMAXINFO, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, WM_GETMINMAXINFO,
+    WM_SIZE,
 };
 
 #[derive(Clone, Copy)]
@@ -151,7 +152,9 @@ impl Layout {
                             y,
                             width,
                             height,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
+                            // Statics do not repaint on resize; copied pixels of rewrapped
+                            // text would overlap the new text.
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
                         )
                     };
                     if positions.is_null() {
