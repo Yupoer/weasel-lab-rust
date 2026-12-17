@@ -84,6 +84,8 @@ const CHECKED_IMAGE: u32 = 2 << 12;
 const UNCHECKED_IMAGE: u32 = 1 << 12;
 /// ERROR_SUCCESS_REBOOT_REQUIRED: uninstall-weasel-rust.ps1 removed everything but files programs still use.
 const RESTART_NEEDED: i32 = 3010;
+/// ERROR_CANCELLED: the Windows permission prompt was declined.
+const CANCELLED: i32 = 1223;
 const PAGE_NAMES: [&str; 3] = ["輸入方案", "外觀", "維護"];
 
 // Windows 11 Settings colors: a light gray window behind white page cards.
@@ -752,6 +754,10 @@ fn uninstall(page: HWND) {
         Ok(RESTART_NEEDED) => (
             MB_ICONINFORMATION,
             "已移除小狼毫 Rust。仍被其他程式使用的檔案，會在重新啟動電腦後自動清除。".to_owned(),
+        ),
+        Ok(CANCELLED) => (
+            MB_ICONWARNING,
+            "已取消：沒有取得系統管理員權限。輸入法鍵盤與開機啟動項目已先移除，再按一次「移除…」即可完成。".to_owned(),
         ),
         Ok(code) => (
             MB_ICONWARNING,
