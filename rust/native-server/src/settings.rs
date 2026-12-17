@@ -884,10 +884,10 @@ fn describe(schema: &Schema, hotkeys: &str) -> String {
     let mut text = schema.details.trim_end().to_owned();
     if !schema.prefixes.is_empty() {
         text.push_str(
-            "\n\n【前綴與尾綴】\n\
+            "\n\n【前綴與結束鍵】\n\
              前綴是打在最前面的鍵：先打前綴，後面的按鍵就改查另一套字典，組字區會出現下表的模式名稱，\
              有的模式還會在候選列出用法。\n\
-             尾綴是結束這段輸入的鍵：按下後，接著打的字回到本方案。沒有列出尾綴的模式，打完直接選字。\n",
+             結束鍵寫在「…」後面：按下後，接著打的字回到本方案。沒有結束鍵的模式，打完直接選字。\n",
         );
         for prefix in &schema.prefixes {
             text.push_str(&format!("\n「{}」", prefix.keys));
@@ -908,9 +908,23 @@ fn describe(schema: &Schema, hotkeys: &str) -> String {
                 prefix.keys
             ));
             if let Some(suffix) = &prefix.suffix {
-                text.push_str(&format!("按「{suffix}」結束後，可以接著打中文。"));
+                text.push_str(&format!("按結束鍵「{suffix}」後，可以接著打中文。"));
             }
         }
+    }
+    // Schemas that mix languages, such as 洋蔥 mix-in, list in their name which key after a
+    // spelling gives which script, such as 〔拉日 ˇ ˋ 韓〕.
+    let legend = schema
+        .choice
+        .name
+        .split_once('〔')
+        .and_then(|(_, rest)| rest.split_once('〕'))
+        .map(|(legend, _)| legend.trim());
+    if let Some(legend) = legend.filter(|legend| !legend.is_empty()) {
+        text.push_str(&format!(
+            "\n\n【聲調尾綴】\n這個方案可以直接打外語：用同一組按鍵照外語的拼字打（例如英文、日文羅馬字），最後補一個尾綴鍵，\
+             候選就會出現拉丁字母、假名或韓文。哪個鍵出哪種文字，看方案名稱的〔{legend}〕，細節見最上面的作者說明。"
+        ));
     }
     if !schema.switches.is_empty() {
         let switches: Vec<_> = schema.switches.iter().map(|states| states.join("／")).collect();
