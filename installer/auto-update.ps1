@@ -119,7 +119,8 @@ try {
   # The installed files themselves are the previous manifest, so no other install record can drift.
   $next = Get-Content -LiteralPath (Join-Path $package 'install-manifest.json') -Raw | ConvertFrom-Json
   $previous = @(foreach ($entry in $next) {
-    [pscustomobject]@{ Path = $entry.Path; Hash = (Get-FileHash -LiteralPath (Join-Path $program $entry.Path)).Hash }
+    # A file this release adds is not installed yet and has no hash.
+    [pscustomobject]@{ Path = $entry.Path; Hash = (Get-FileHash -LiteralPath (Join-Path $program $entry.Path) -ErrorAction SilentlyContinue).Hash }
   })
   $changed = @($next | Where-Object { $name = $_.Path; $_.Hash -ne ($previous | Where-Object Path -eq $name).Hash })
   if ($changed.Count -eq 0) {
