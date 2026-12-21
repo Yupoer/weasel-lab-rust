@@ -1,0 +1,58 @@
+name: ci
+
+# Every pull request and every push to main builds, lints and tests each Rust crate,
+# and checks that the installer and build PowerShell scripts parse. Branch protection
+# on main requires the `ci` job below to pass before a pull request can merge.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add the 32-bit Rust target and clippy
+        run: |
+          rustup target add i686-pc-windows-msvc
+          rustup component add clippy
+
+      - name: Parse the PowerShell scripts
+        run: |
+          $failed = $false
+          foreach ($file in Get-ChildItem installer, coexistence, test, extract_changelog.ps1 -Recurse -Include *.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors) | Out-Null
+            foreach ($e in $errors) { "::error file=$($file.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+
+      # The root workspace holds tsf-transport and native-protocol; the other crates have their own lock files.
+      - name: Clippy and tests
+        run: |
+          $crates = '.', 'rust/rime-engine', 'rust/profile-probe', 'rust/native-client', 'rust/native-tip',
+            'rust/native-server', 'rust/native-ui', 'rust/native-register'
+          foreach ($crate in $crates) {
+            $manifest = Join-Path $crate Cargo.toml
+            "::group::$crate"
+            cargo clippy --locked --all-targets --all-features --manifest-path $manifest
+            if ($LASTEXITCODE -ne 0) { throw "clippy failed for $crate" }
+            cargo test --locked --all-features --manifest-path $manifest
+            if ($LASTEXITCODE -ne 0) { throw "tests failed for $crate" }
+            "::endgroup::"
+          }
+
+      # Release ships a 32-bit TIP for 32-bit applications; make sure it still compiles.
+      - name: Check the 32-bit TIP
+        run: |
+          cargo clippy --locked --target i686-pc-windows-msvc --manifest-path rust/native-tip/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw '32-bit native-tip failed' }
