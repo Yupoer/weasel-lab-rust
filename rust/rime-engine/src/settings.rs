@@ -108,7 +108,13 @@ impl Settings {
             schemas.push(schema);
         }
         schemas.extend(available);
+        let build = user.join("build");
         for schema in &mut schemas {
+            // Schemas that were never enabled are not compiled, and librime logs a warning
+            // for each one it is asked to open.
+            if !build.join(format!("{}.schema.yaml", schema.choice.id)).exists() {
+                continue;
+            }
             if let Some(mut config) = engine.schema_config(&CString::new(schema.choice.id.as_str())?) {
                 (schema.prefixes, schema.switches) = schema_usage(&mut config)?;
             }
