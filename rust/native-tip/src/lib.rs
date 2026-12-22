@@ -66,7 +66,7 @@ impl IClassFactory_Impl for Factory_Impl {
             LOCKS.fetch_add(1, Ordering::Relaxed);
         } else {
             LOCKS
-                .fetch_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1))
+                .try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1))
                 .map_err(|_| Error::from_hresult(E_UNEXPECTED))?;
         }
         Ok(())
