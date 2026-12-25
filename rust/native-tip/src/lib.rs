@@ -65,12 +65,21 @@ impl IClassFactory_Impl for Factory_Impl {
         if lock.as_bool() {
             LOCKS.fetch_add(1, Ordering::Relaxed);
         } else {
-            LOCKS
-                .try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1))
-                .map_err(|_| Error::from_hresult(E_UNEXPECTED))?;
+            decrement_lock(&LOCKS)?;
         }
         Ok(())
     }
+}
+
+fn decrement_lock(locks: &AtomicUsize) -> Result<()> {
+    let mut current = locks.load(Ordering::Relaxed);
+    while let Some(next) = current.checked_sub(1) {
+        match locks.compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => return Ok(()),
+            Err(observed) => current = observed,
+        }
+    }
+    Err(Error::from_hresult(E_UNEXPECTED))
 }
 
 /// Returns the class factory for the Weasel Rust text service.
@@ -110,5 +119,22 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
         S_OK
     } else {
         S_FALSE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decrement_lock_decrements_without_underflow() {
+        let locks = AtomicUsize::new(2);
+        assert!(decrement_lock(&locks).is_ok());
+        assert_eq!(locks.load(Ordering::Acquire), 1);
+        assert!(decrement_lock(&locks).is_ok());
+        assert_eq!(locks.load(Ordering::Acquire), 0);
+        let err = decrement_lock(&locks).expect_err("underflow must fail");
+        assert_eq!(err.code(), E_UNEXPECTED);
+        assert_eq!(locks.load(Ordering::Acquire), 0);
     }
 }
