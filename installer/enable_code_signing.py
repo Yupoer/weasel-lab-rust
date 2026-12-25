@@ -48,6 +48,7 @@ def create_cert_with_certreq(cer_path: Path) -> None:
             [str(certreq), "-new", "-q", str(inf_path), str(cer_path)],
             capture_output=True,
             text=True,
+            errors="replace",
         )
         if proc.returncode != 0:
             raise RuntimeError(f"certreq failed: {proc.stderr.strip() or proc.stdout.strip()}")
@@ -115,6 +116,7 @@ def main() -> int:
                 [str(certutil), "-addstore", "-f", store, str(cer_path)],
                 capture_output=True,
                 text=True,
+                errors="replace",
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"certutil -addstore {store} failed: {proc.stderr.strip() or proc.stdout.strip()}")
