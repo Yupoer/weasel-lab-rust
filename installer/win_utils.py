@@ -160,6 +160,7 @@ def _probe_python_version(exe: Path) -> tuple[int, int] | None:
             [str(exe), "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=10,
             creationflags=CREATE_NO_WINDOW,
         )
@@ -498,6 +499,7 @@ def register_scheduled_task(
             [str(schtasks), "/Create", "/TN", name, "/XML", str(tmp), "/F"],
             capture_output=True,
             text=True,
+            errors="replace",
             creationflags=CREATE_NO_WINDOW,
         )
         if proc.returncode != 0:
@@ -551,7 +553,7 @@ def set_private_acl(path: Path, grants: Sequence[str], owner: str | None = None)
     cmd = [str(icacls), str(path), "/inheritance:r"]
     for grant in grants:
         cmd.extend(["/grant:r", grant])
-    proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", creationflags=CREATE_NO_WINDOW)
     if proc.returncode != 0:
         raise RuntimeError(f"icacls failed for {path}: {proc.stderr.strip() or proc.stdout.strip()}")
     if owner:
@@ -559,6 +561,7 @@ def set_private_acl(path: Path, grants: Sequence[str], owner: str | None = None)
             [str(icacls), str(path), "/setowner", owner],
             capture_output=True,
             text=True,
+            errors="replace",
             creationflags=CREATE_NO_WINDOW,
         )
         if proc.returncode != 0:
@@ -773,6 +776,7 @@ def sign_pe_file(path: Path, thumbprint: str) -> None:
         [str(signtool), "sign", "/fd", "SHA256", "/sha1", thumbprint, "/s", "My", str(path)],
         capture_output=True,
         text=True,
+        errors="replace",
         creationflags=CREATE_NO_WINDOW,
     )
     if proc.returncode != 0:
@@ -795,6 +799,7 @@ def find_msvc_and_sdk(architecture: str) -> tuple[Path, Path, Path]:
         ],
         capture_output=True,
         text=True,
+        errors="replace",
         creationflags=CREATE_NO_WINDOW,
     )
     vs = proc.stdout.strip()
