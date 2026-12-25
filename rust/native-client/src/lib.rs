@@ -92,11 +92,16 @@ impl Client {
     }
 
     pub fn warm(&mut self) {
-        if let Ok(queue) = self.start() {
-            let _ = queue.inbox.send(Work {
-                job: Job::Warm,
-                deadline: Instant::now() + WARM_BUDGET,
-            });
+        match self.start() {
+            Ok(queue) => {
+                let _ = queue.inbox.send(Work {
+                    job: Job::Warm,
+                    deadline: Instant::now() + WARM_BUDGET,
+                });
+            }
+            Err(error) => {
+                fault!("worker-start", "warm failed to start worker: {error}");
+            }
         }
     }
 
@@ -122,8 +127,12 @@ impl Client {
     }
 
     pub fn request(&mut self, request: Request) -> ResultFrame {
-        let deadline = Instant::now() + REQUEST_BUDGET;
-        let queue = self.start().map_err(|_| RequestError::Unsent)?;
+        let started = Instant::now();
+        let deadline = started + REQUEST_BUDGET;
+        let queue = self.start().map_err(|error| {
+            fault!("worker-start", "request failed to start worker: {error}");
+            RequestError::Unsent
+        })?;
         let phase = Arc::new(AtomicU8::new(PENDING));
         let (completion, answer) = mpsc::sync_channel(0);
         queue
@@ -136,14 +145,36 @@ impl Client {
                     completion,
                 },
             })
-            .map_err(|_| RequestError::Unsent)?;
-        if let Ok(result) = answer.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            return result;
-        }
-        match phase.compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Err(RequestError::Unsent),
-            Err(_) => Err(RequestError::Indeterminate),
+            .map_err(|_| {
+                fault!("worker-inbox", "worker inbox closed before sending request");
+                RequestError::Unsent
+            })?;
+        match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(recv_err) => {
+                let elapsed_ms = started.elapsed().as_millis();
+                match phase.compare_exchange(
+                    PENDING,
+                    CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        fault!(
+                            "ipc-timeout-unsent",
+                            "request timed out after {elapsed_ms}ms before pipe submit ({recv_err:?}); key bypassed to app"
+                        );
+                        Err(RequestError::Unsent)
+                    }
+                    Err(_) => {
+                        fault!(
+                            "ipc-timeout-indeterminate",
+                            "request timed out after {elapsed_ms}ms awaiting server reply ({recv_err:?}); resetting session"
+                        );
+                        Err(RequestError::Indeterminate)
+                    }
+                }
+            }
         }
     }
 
@@ -220,8 +251,28 @@ impl Worker {
                     if let Some(pipe) = &mut self.pipe {
                         let result = encode(&request)
                             .and_then(|request| pipe.exchange(&request, deadline, || true));
-                        if !matches!(result, Ok(Some(Reply::Input(_)))) {
-                            self.pipe = None;
+                        match result {
+                            Ok(Some(Reply::Input(_))) => {}
+                            Ok(None) => {
+                                fault!("ipc-notify", "notify timed out, dropping pipe");
+                                self.pipe = None;
+                            }
+                            Ok(Some(Reply::Error(message))) => {
+                                fault!("ipc-notify", "notify rejected by server: {message}");
+                                self.pipe = None;
+                            }
+                            Ok(Some(Reply::Control(_))) => {
+                                fault!("ipc-notify", "unexpected control reply to notify, dropping pipe");
+                                self.pipe = None;
+                            }
+                            Err(error) => {
+                                fault!(
+                                    "ipc-notify",
+                                    "notify pipe error, dropping pipe: {error} (os={:?})",
+                                    error.raw_os_error()
+                                );
+                                self.pipe = None;
+                            }
                         }
                     }
                 }
@@ -244,14 +295,23 @@ impl Worker {
     fn prepare(&mut self, deadline: Instant) -> Option<&mut Pipe> {
         if self.pipe.is_none() {
             let mut pipe = Pipe::open(&self.name, deadline)
-                .inspect_err(|error| trace!("pipe open failed: {error}"))
+                .inspect_err(|error| {
+                    fault!(
+                        "pipe-open",
+                        "failed to open server pipe: {error} (os={:?})",
+                        error.raw_os_error()
+                    );
+                })
                 .ok()?;
             let opened = pipe.exchange(&self.open_request, deadline, || true);
             if !matches!(opened, Ok(Some(Reply::Input(_)))) {
-                trace!("session open failed: {}", match opened {
-                    Err(error) => error.to_string(),
-                    Ok(_) => "unexpected reply".into(),
-                });
+                let reason = match opened {
+                    Err(error) => format!("{error} (os={:?})", error.raw_os_error()),
+                    Ok(None) => "deadline expired before open submit".into(),
+                    Ok(Some(Reply::Error(message))) => format!("server error: {message}"),
+                    Ok(Some(_)) => "unexpected reply".into(),
+                };
+                fault!("session-open", "failed to open Rime session: {reason}");
                 return None;
             }
             trace!("session opened");
@@ -264,7 +324,10 @@ impl Worker {
         if phase.load(Ordering::Acquire) == CANCELLED {
             return Err(RequestError::Unsent);
         }
-        let request = encode(&request).map_err(|_| RequestError::Unsent)?;
+        let request = encode(&request).map_err(|error| {
+            fault!("ipc-encode", "failed to encode request: {error}");
+            RequestError::Unsent
+        })?;
         let pipe = self.prepare(deadline).ok_or(RequestError::Unsent)?;
         match pipe.exchange(&request, deadline, || {
             phase
@@ -274,10 +337,21 @@ impl Worker {
             Ok(Some(Reply::Input(result))) => Ok(result),
             Ok(None) => Err(RequestError::Unsent),
             Ok(Some(Reply::Error(message))) => {
+                fault!("server-rejected", "server rejected request: {message}");
                 self.pipe = None;
                 Err(RequestError::Rejected(message))
             }
-            Err(_) | Ok(Some(Reply::Control(_))) => {
+            Err(error) => {
+                fault!(
+                    "ipc-io",
+                    "pipe exchange failed: {error} (os={:?})",
+                    error.raw_os_error()
+                );
+                self.pipe = None;
+                Err(RequestError::Indeterminate)
+            }
+            Ok(Some(Reply::Control(_))) => {
+                fault!("ipc-protocol", "unexpected control reply for input request");
                 self.pipe = None;
                 Err(RequestError::Indeterminate)
             }
