@@ -19,6 +19,19 @@ from pathlib import Path
 from typing import Any, Sequence
 from xml.sax.saxutils import escape as xml_escape
 
+
+def configure_stdio() -> None:
+    """Ensure redirected Windows stdout/stderr never fail with CP950/ANSI UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+configure_stdio()
+
 CREATE_NO_WINDOW = 0x08000000
 ERROR_CANCELLED = 1223
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
