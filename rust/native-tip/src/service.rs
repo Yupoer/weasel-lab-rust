@@ -3,7 +3,7 @@ use crate::candidates::{Panel, Presentation};
 use crate::edit;
 use crate::key::KeyMessage;
 use crate::mode::ModeIndicator;
-use weasel_native_client::trace;
+use weasel_native_client::{fault, trace};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::WindowsAndMessaging::GetMessageTime;
 use std::cell::{Cell, RefCell};
@@ -116,6 +116,9 @@ impl Tip_Impl {
         let message_age = unsafe { GetTickCount() }.wrapping_sub(unsafe { GetMessageTime() } as u32);
         trace!("activate flags={flags:#x} last_message_age={message_age}ms");
         let result = self.activate_inner(manager, id, flags);
+        if let Err(ref error) = result {
+            fault!("tip-activate", "TIP activate failed (flags={flags:#x}): {error}");
+        }
         trace!("activate done in {:?}: {result:?}", started.elapsed());
         result
     }
@@ -164,7 +167,13 @@ impl Tip_Impl {
             let _ = ITfTextInputProcessor_Impl::Deactivate(self);
             return advise;
         }
-        let indicator = ModeIndicator::attach(manager).ok().map(Rc::new);
+        let indicator = match ModeIndicator::attach(manager) {
+            Ok(indicator) => Some(Rc::new(indicator)),
+            Err(error) => {
+                fault!("mode-indicator", "ModeIndicator::attach failed: {error}");
+                None
+            }
+        };
         if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
             activation.indicator = indicator;
         }
@@ -265,6 +274,13 @@ impl Tip_Impl {
     fn key_inner(&self, context: Ref<ITfContext>, message: KeyMessage, test: bool) -> BOOL {
         let Some(context) = context.as_ref() else {
             trace!("key without context");
+            if !message.is_release() {
+                fault!(
+                    "key-no-context",
+                    "key bypassed TIP (class={}, test={test}): TSF passed null context",
+                    message.key_class()
+                );
+            }
             return false.into();
         };
         let target = self.shared.target(context).or_else(|| {
@@ -279,6 +295,30 @@ impl Tip_Impl {
         });
         let Some(target) = target else {
             trace!("key without a focused target");
+            if !message.is_release() {
+                let (activated, foreground, focus_diag) = {
+                    let state = self.shared.state.borrow();
+                    let activated = state.activation.is_some();
+                    let foreground = state.activation.as_ref().is_some_and(|a| a.foreground);
+                    let focus_diag = match &state.activation {
+                        None => "no-activation",
+                        Some(activation) => match unsafe { activation.manager.GetFocus() } {
+                            Err(_) => "GetFocus-none",
+                            Ok(doc) => match unsafe { doc.GetTop() } {
+                                Err(_) => "GetTop-err",
+                                Ok(top) if &top == context => "top-matched-but-unbound",
+                                Ok(_) => "top-context-mismatch",
+                            },
+                        },
+                    };
+                    (activated, foreground, focus_diag)
+                };
+                fault!(
+                    "key-no-target",
+                    "key bypassed TIP (class={}, test={test}): no focused target (activated={activated}, foreground={foreground}, focus={focus_diag})",
+                    message.key_class()
+                );
+            }
             return false.into();
         };
         if let Some((previous, eaten)) = target.last_test.get()
@@ -291,8 +331,14 @@ impl Tip_Impl {
         }
         target.last_test.set(None);
 
-        let eaten = if !editable(context) {
-            trace!("key in a read-only context");
+        let eaten = if let Some(reason) = non_editable_reason(context) {
+            trace!("key in a read-only context ({reason})");
+            if message.is_letter_down() {
+                fault!(
+                    "key-non-editable",
+                    "letter bypassed TIP (test={test}): context not editable ({reason})"
+                );
+            }
             self.shared.abort(&target);
             false
         } else {
@@ -304,7 +350,15 @@ impl Tip_Impl {
                     false
                 }
                 Some(request) => self.shared.request(&target, request),
-                None => false,
+                None => {
+                    if message.is_letter_down() {
+                        fault!(
+                            "key-unmapped",
+                            "letter bypassed TIP (test={test}): KeyMessage::request returned None"
+                        );
+                    }
+                    false
+                }
             }
         };
         if test && !target.retired.get() {
@@ -380,6 +434,13 @@ impl Shared {
     }
 
     fn request(self: &Rc<Self>, target: &Rc<Target>, request: Request) -> bool {
+        let is_letter = matches!(
+            request,
+            Request::Key {
+                keysym,
+                modifiers: 0
+            } if (0x61..=0x7a).contains(&keysym)
+        );
         let (result, id, indicator) = {
             let mut state = self.state.borrow_mut();
             if target.retired.get()
@@ -388,9 +449,19 @@ impl Shared {
                     .as_ref()
                     .is_none_or(|current| !Rc::ptr_eq(target, current))
             {
+                if is_letter {
+                    fault!(
+                        "request-stale-target",
+                        "letter dropped: target retired={} or no longer focused",
+                        target.retired.get()
+                    );
+                }
                 return false;
             }
             let Some(activation) = &mut state.activation else {
+                if is_letter {
+                    fault!("request-not-activated", "letter dropped: TIP not activated");
+                }
                 return false;
             };
             (
@@ -401,6 +472,17 @@ impl Shared {
         };
         match result {
             Ok(frame) => {
+                if is_letter
+                    && !frame.ascii_mode
+                    && !frame.handled
+                    && frame.composition.is_none()
+                    && frame.commit.is_none()
+                {
+                    fault!(
+                        "rime-unhandled-chinese",
+                        "letter unhandled in Chinese mode (ascii_mode=false, handled=false)"
+                    );
+                }
                 if let Some(indicator) = indicator {
                     indicator.update(Some(frame.ascii_mode));
                 }
@@ -431,14 +513,20 @@ impl Shared {
 
     fn apply(self: &Rc<Self>, target: &Rc<Target>, id: u32, frame: Frame) -> bool {
         let handled = frame.handled;
-        if (frame.commit.is_some()
-            || frame.composition.is_some()
+        let has_commit = frame.commit.is_some();
+        let has_composition = frame.composition.is_some();
+        if (has_commit
+            || has_composition
             || frame.menu.is_some()
             || target.pending_writes.get() != 0
             || target.composition.borrow().is_some()
             || target.presentation.borrow().is_some())
-            && edit::apply(self, target, id, frame).is_err()
+            && let Err(error) = edit::apply(self, target, id, frame)
         {
+            fault!(
+                "edit-apply",
+                "edit::apply failed (handled={handled}, commit={has_commit}, comp={has_composition}): {error}"
+            );
             self.abort(target);
         }
         handled
@@ -486,21 +574,29 @@ impl Shared {
 }
 
 fn editable(context: &ITfContext) -> bool {
-    if !unsafe { context.GetStatus() }
-        .is_ok_and(|status| status.dwDynamicFlags & (TF_SD_READONLY | TF_SD_LOADING) == 0)
-    {
-        return false;
+    non_editable_reason(context).is_none()
+}
+
+fn non_editable_reason(context: &ITfContext) -> Option<&'static str> {
+    let Ok(status) = (unsafe { context.GetStatus() }) else {
+        return Some("GetStatus-failed");
+    };
+    let readonly = status.dwDynamicFlags & TF_SD_READONLY != 0;
+    let loading = status.dwDynamicFlags & TF_SD_LOADING != 0;
+    match (readonly, loading) {
+        (true, true) => return Some("TF_SD_READONLY|TF_SD_LOADING"),
+        (true, false) => return Some("TF_SD_READONLY"),
+        (false, true) => return Some("TF_SD_LOADING"),
+        (false, false) => {}
     }
     let Ok(compartments) = context.cast::<ITfCompartmentMgr>() else {
-        return true;
+        return None;
     };
-    ![
-        GUID_COMPARTMENT_KEYBOARD_DISABLED,
-        GUID_COMPARTMENT_EMPTYCONTEXT,
-    ]
-    .into_iter()
-    .any(|guid| {
-        unsafe {
+    for (guid, label) in [
+        (GUID_COMPARTMENT_KEYBOARD_DISABLED, "KEYBOARD_DISABLED"),
+        (GUID_COMPARTMENT_EMPTYCONTEXT, "EMPTYCONTEXT"),
+    ] {
+        if unsafe {
             compartments
                 .GetCompartment(&guid)
                 .and_then(|compartment| compartment.GetValue())
@@ -508,7 +604,11 @@ fn editable(context: &ITfContext) -> bool {
         .ok()
         .and_then(|value| i32::try_from(&value).ok())
         .is_some_and(|disabled| disabled != 0)
-    })
+        {
+            return Some(label);
+        }
+    }
+    None
 }
 
 impl ITfTextInputProcessor_Impl for Tip_Impl {
