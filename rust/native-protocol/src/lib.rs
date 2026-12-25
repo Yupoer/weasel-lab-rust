@@ -3,6 +3,7 @@ use std::io;
 use std::ops::Range;
 
 pub mod menu;
+pub mod update;
 
 pub const MAX_MESSAGE: usize = 64 * 1024;
 pub const TIP_CLSID: u128 = 0x60d6a742_de98_458d_979a_dceff2207b8d;
