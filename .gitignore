@@ -62,3 +62,5 @@ arm64x_wrapper/*.exp
 /rust/*/target/
 /test/RustTsfHost/.build-*/
 /test/RustNativeIme/.runs/
+__pycache__/
+*.pyc

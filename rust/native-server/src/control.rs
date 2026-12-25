@@ -180,12 +180,12 @@ pub(crate) fn installed_logs() -> io::Result<std::path::PathBuf> {
     Ok(installed_root()?.with_file_name("logs"))
 }
 
-/// Present while sign-in auto-update is turned off; installer\auto-update.ps1 reads the same path.
+/// Present while sign-in auto-update is turned off; installer\auto_update.py reads the same path.
 pub(crate) fn auto_update_disabled_marker() -> io::Result<std::path::PathBuf> {
     Ok(installed_root()?.with_file_name("auto-update-disabled"))
 }
 
-/// "percent<TAB>message" written by installer\auto-update.ps1 (and the check button); percent -1 is a failure.
+/// "percent<TAB>message" written by installer\auto_update.py (and the check button); percent -1 is a failure.
 pub(crate) fn update_status_path() -> io::Result<std::path::PathBuf> {
     Ok(installed_root()?.with_file_name("update-status"))
 }

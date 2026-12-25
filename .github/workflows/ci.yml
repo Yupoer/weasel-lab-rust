@@ -26,15 +26,29 @@ jobs:
           rustup target add i686-pc-windows-msvc
           rustup component add clippy
 
-      - name: Parse the PowerShell scripts
+      - name: Verify Python scripts and zero PowerShell scripts
+        shell: python
         run: |
-          $failed = $false
-          foreach ($file in Get-ChildItem installer, coexistence, test, extract_changelog.ps1 -Recurse -Include *.ps1) {
-            $errors = $null
-            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors) | Out-Null
-            foreach ($e in $errors) { "::error file=$($file.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"; $failed = $true }
-          }
-          if ($failed) { exit 1 }
+          import pathlib, py_compile, subprocess, sys
+
+          ps1_files = [
+              p for p in pathlib.Path(".").rglob("*.ps1")
+              if ".git" not in p.parts and "target" not in p.parts
+          ]
+          if ps1_files:
+              print("Unexpected .ps1 scripts found:", [str(p) for p in ps1_files])
+              sys.exit(1)
+
+          py_files = sorted(
+              p for p in pathlib.Path(".").rglob("*.py")
+              if ".git" not in p.parts and "target" not in p.parts
+          )
+          for py_file in py_files:
+              py_compile.compile(str(py_file), doraise=True)
+          print(f"Compiled {len(py_files)} Python scripts with zero .ps1 files.")
+
+          res = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "installer/tests", "-v"])
+          sys.exit(res.returncode)
 
       # The root workspace holds tsf-transport and native-protocol; the other crates have their own lock files.
       - name: Clippy and tests
