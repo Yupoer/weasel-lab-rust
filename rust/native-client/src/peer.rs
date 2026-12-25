@@ -49,12 +49,19 @@ pub(crate) fn authenticate(pipe: HANDLE) -> io::Result<()> {
         && server_session.HighPart == client_session.HighPart;
     // An elevated app runs in its own logon session. It may still use the user's server when that
     // server is this installation's own program, whose folder only an administrator can change.
-    let trusted = same_session
-        || (same_user(&server, &client)? && installed_server(process.as_raw_handle()));
+    let same_user = same_user(&server, &client)?;
+    let installed = if same_session {
+        true
+    } else {
+        installed_server(process.as_raw_handle())
+    };
+    let trusted = same_session || (same_user && installed);
     if !trusted || level < MEDIUM_INTEGRITY {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "untrusted IME server",
+            format!(
+                "untrusted IME server (pid={pid}, same_session={same_session}, same_user={same_user}, installed={installed}, integrity={level:#x})"
+            ),
         ));
     }
     Ok(())

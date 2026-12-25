@@ -16,11 +16,12 @@ use weasel_native_protocol::{
 use weasel_rime_engine::deploy::Changes;
 use weasel_rime_engine::settings::INLINE_PREEDIT_CHOICE;
 use weasel_rime_engine::{Config as RimeConfig, DataMode, Engine, KeyEvent, Session};
-use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
+use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, SYSTEMTIME};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
 };
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread,
     MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, ProcessMemoryPriority, SetPriorityClass,
@@ -36,12 +37,30 @@ use crate::staged_settings;
 
 type Peer = usize;
 
-/// Writes a line for the Log folder. Input keeps working when nobody reads the stream: a failed
-/// `println!` panics, and the release build aborts on a panic.
+fn local_timestamp() -> String {
+    let mut now = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    unsafe { GetLocalTime(&mut now) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds
+    )
+}
+
+/// Writes a timestamped line for the Log folder. Input keeps working when nobody reads the stream:
+/// a failed `println!` panics, and the release build aborts on a panic.
 macro_rules! log {
     ($stream:ident, $($arg:tt)*) => {{
         use std::io::Write;
-        let _ = writeln!(io::$stream(), $($arg)*);
+        let _ = writeln!(io::$stream(), "[{}] {}", crate::server::local_timestamp(), format_args!($($arg)*));
     }};
 }
 
@@ -70,7 +89,16 @@ fn reset_peer_sessions(peers: &mut HashMap<Peer, Connected<'_>>) {
 /// up to 280 ms to open and 390 ms for its first key, past the TIP's 120 ms budget, so those keys
 /// reached the application as English. This session holds the dictionaries and user databases.
 fn resident_session(engine: &Engine) -> Option<Session<'_>> {
-    let mut session = engine.create_session().ok()?;
+    let mut session = match engine.create_session() {
+        Ok(session) => session,
+        Err(error) => {
+            log!(
+                stderr,
+                "Failed to create resident Rime session (dictionaries may unload): {error}"
+            );
+            return None;
+        }
+    };
     session.set_option(c"ascii_mode", false);
     // Translators open their dictionaries on the first lookup.
     session.process_key(KeyEvent {
@@ -101,7 +129,11 @@ fn raise_priority() {
     if unsafe { SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS) } == 0
         || unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0
     {
-        eprintln!("Weasel Rust server CPU priority: {}", io::Error::last_os_error());
+        log!(
+            stderr,
+            "Weasel Rust server CPU priority: {}",
+            io::Error::last_os_error()
+        );
     }
     let memory = MEMORY_PRIORITY_INFORMATION {
         MemoryPriority: MEMORY_PRIORITY_NORMAL,
@@ -115,7 +147,11 @@ fn raise_priority() {
         )
     } == 0
     {
-        eprintln!("Weasel Rust server memory priority: {}", io::Error::last_os_error());
+        log!(
+            stderr,
+            "Weasel Rust server memory priority: {}",
+            io::Error::last_os_error()
+        );
     }
     let status = unsafe {
         NtSetInformationProcess(
@@ -126,7 +162,7 @@ fn raise_priority() {
         )
     };
     if status < 0 {
-        eprintln!("Weasel Rust server I/O priority: NTSTATUS {status:#x}");
+        log!(stderr, "Weasel Rust server I/O priority: NTSTATUS {status:#x}");
     }
 }
 
@@ -424,6 +460,16 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                 }
             }
             Event::Request(peer, request, reply) => {
+                let request_kind = match &request {
+                    Request::Open { .. } => "open",
+                    Request::Key { .. } => "key",
+                    Request::Select { .. } => "select",
+                    Request::Page { .. } => "page",
+                    Request::Clear => "clear",
+                    Request::Disarm => "disarm",
+                    Request::Control { .. } => "control",
+                };
+                let is_open = matches!(request, Request::Open { .. });
                 let letter = matches!(request, Request::Key { keysym, modifiers: 0 } if (0x61..=0x7a).contains(&keysym));
                 let key = match request {
                     Request::Key { keysym, modifiers } => Some((keysym, modifiers)),
@@ -442,7 +488,17 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                     request,
                 ) {
                     Ok(frame) => Reply::Input(frame),
-                    Err(error) => Reply::Error(error.to_string()),
+                    Err(error) => {
+                        let app = sessions
+                            .get(&peer)
+                            .map(|c| c.application.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "<unopened>".into());
+                        log!(
+                            stderr,
+                            "Request {request_kind} failed for peer {peer} ({app:?}): {error}"
+                        );
+                        Reply::Error(error.to_string())
+                    }
                 };
                 let lost = match &reply_value {
                     Reply::Input(frame) => {
@@ -453,10 +509,60 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                     }
                     _ => true,
                 };
+                let reply_is_err = matches!(reply_value, Reply::Error(_));
+                let opened_ascii = if is_open {
+                    match &reply_value {
+                        Reply::Input(frame) => Some(frame.ascii_mode),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let _ = reply.send(reply_value);
                 // Keys past the TIP's budget reach the application as English.
                 if timer.elapsed() >= SLOW_REQUEST {
-                    log!(stdout, "Slow request: {:?} after {:?}", key, timer.elapsed());
+                    let app = sessions
+                        .get(&peer)
+                        .map(|c| c.application.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "<unopened>".into());
+                    log!(
+                        stdout,
+                        "Slow request ({request_kind}) for {app:?} after {:?}",
+                        timer.elapsed()
+                    );
+                }
+                if let (Some(ascii_mode), Some(connected)) = (opened_ascii, sessions.get(&peer)) {
+                    let schema = connected
+                        .session
+                        .as_ref()
+                        .and_then(|session| session.schema.as_ref());
+                    let broken_schema =
+                        schema.is_none_or(|id| id.to_bytes().is_empty() || id.to_bytes().starts_with(b"."));
+                    if ascii_mode || broken_schema {
+                        log!(
+                            stdout,
+                            "{:?} opened session in initial state ascii_mode={ascii_mode} schema={schema:?}",
+                            connected.application
+                        );
+                    }
+                }
+                if letter && lost {
+                    let (app, schema) = sessions.get(&peer).map_or_else(
+                        || ("<unopened>".into(), None),
+                        |connected| {
+                            (
+                                connected.application.to_string_lossy().into_owned(),
+                                connected
+                                    .session
+                                    .as_ref()
+                                    .and_then(|session| session.schema.clone()),
+                            )
+                        },
+                    );
+                    log!(
+                        stderr,
+                        "Unhandled letter in Chinese mode for {app:?} (schema={schema:?}, reply_err={reply_is_err})"
+                    );
                 }
                 // A mode or schema switch the user did not mean shows up as "only English".
                 if let (Some((keysym, modifiers)), Some((was_ascii, was_schema)), Some(connected)) =
@@ -690,6 +796,10 @@ impl Health {
             // Redeploying again would only repeat the same result; tell the user once instead.
             if !self.gave_up {
                 self.gave_up = true;
+                log!(
+                    stderr,
+                    "Automatic repair skipped: redeploy cooldown active"
+                );
                 notify(
                     "自動重新部署後仍無法輸入中文。請重新啟動輸入法服務，或到「輸入法設定」的「維護」開啟 Log 資料夾查看原因。".into(),
                     true,
@@ -802,6 +912,11 @@ fn serve(peer: Peer, pipe: &Pipe, tx: &Sender<Event>) -> io::Result<()> {
         let len = pipe.read(&mut buffer)?;
         let response = match decode_request(&buffer[..len]) {
             Ok(Request::Control { .. }) if !pipe.is_settings_client() => {
+                log!(
+                    stderr,
+                    "Rejected control command from untrusted peer {peer}: {}",
+                    pipe.describe_client()
+                );
                 Reply::Error("service commands must come from the Rust settings program".into())
             }
             Ok(request) => {
@@ -809,7 +924,14 @@ fn serve(peer: Peer, pipe: &Pipe, tx: &Sender<Event>) -> io::Result<()> {
                     .map_err(|_| io::Error::other("engine stopped"))?;
                 rx.recv().map_err(|_| io::Error::other("engine stopped"))?
             }
-            Err(_) => Reply::Error("invalid request".into()),
+            Err(_) => {
+                log!(
+                    stderr,
+                    "Invalid request ({len} bytes) from peer {peer}: {}",
+                    pipe.describe_client()
+                );
+                Reply::Error("invalid request".into())
+            }
         };
         let result = pipe.write(&encode(&response)?);
         if matches!(response, Reply::Control(ControlResult::Stopping { .. })) {
@@ -933,10 +1055,22 @@ fn disarm(session: &mut Session<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Health, Repair, changed_sources, last_build_time};
+    use super::{Health, Repair, changed_sources, last_build_time, local_timestamp};
     use crate::data::Config;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use weasel_rime_engine::DataMode;
+
+    #[test]
+    fn timestamp_has_expected_format() {
+        let ts = local_timestamp();
+        assert_eq!(ts.len(), 23);
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[7..8], "-");
+        assert_eq!(&ts[10..11], " ");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        assert_eq!(&ts[19..20], ".");
+    }
 
     fn lose_letters(health: &mut Health) -> Option<Repair> {
         (0..Health::MISSES)
