@@ -252,6 +252,8 @@ class Updater:
         env["PATH"] = f"{cargo_bin};{env.get('PATH', '')}"
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GCM_INTERACTIVE"] = "never"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8:replace"
         git = shutil.which("git.exe", path=env["PATH"]) or shutil.which("git", path=env["PATH"])
         if not git:
             raise RuntimeError("git.exe was not found on PATH.")
