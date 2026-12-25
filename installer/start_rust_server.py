@@ -24,11 +24,12 @@ def ensure_signin_task(python_exe: Path) -> None:
     query = subprocess.run(
         [str(schtasks), "/Query", "/TN", task_name, "/XML"],
         capture_output=True,
-        text=True,
         creationflags=win_utils.CREATE_NO_WINDOW,
     )
     script = Path(__file__).resolve()
-    needs_register = query.returncode != 0 or str(script).lower() not in query.stdout.lower()
+    raw = query.stdout or b""
+    decoded = raw.decode("utf-16" if b"\x00" in raw[:64] else "utf-8", errors="replace")
+    needs_register = query.returncode != 0 or str(script).lower() not in decoded.lower()
     if not needs_register:
         return
     conhost = win_utils.windir() / "System32" / "conhost.exe"

@@ -15,7 +15,7 @@ import win_utils  # noqa: E402
 
 
 def git_output(cwd: Path, args: list[str]) -> str:
-    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, errors="replace")
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 

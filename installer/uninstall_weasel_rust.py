@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
                     [sys.executable, str(enable_script), "--action", "Undo"],
                     capture_output=True,
                     text=True,
+                    errors="replace",
                     creationflags=win_utils.CREATE_NO_WINDOW,
                 )
                 for line in ((proc.stdout or "") + (proc.stderr or "")).splitlines():

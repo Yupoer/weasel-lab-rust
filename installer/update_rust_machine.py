@@ -101,7 +101,7 @@ def update_installation(
 
             if run_register:
                 reg = dest / "weasel-native-register.exe"
-                proc = subprocess.run([str(reg), "update-tray-vm"], capture_output=True, text=True)
+                proc = subprocess.run([str(reg), "update-tray-vm"], capture_output=True, text=True, errors="replace")
                 output = (proc.stdout or "") + (proc.stderr or "")
                 print(output, end="")
                 log_path.write_text(output, encoding="utf-8")
