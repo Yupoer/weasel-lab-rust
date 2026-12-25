@@ -67,7 +67,13 @@ def main(argv: list[str] | None = None) -> int:
             shutil.copytree(py_src, dest / "python")
 
         reg = dest / "weasel-native-register.exe"
-        proc = subprocess.run([str(reg), "register-vm"], capture_output=True, text=True, errors="replace")
+        proc = subprocess.run(
+            [str(reg), "register-vm"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         output = (proc.stdout or "") + (proc.stderr or "")
         print(output, end="")
         log_path.write_text(output, encoding="utf-8")
