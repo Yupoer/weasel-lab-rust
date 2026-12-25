@@ -56,13 +56,14 @@ STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 10, "Microsoft JhengHei UI", 400, 0, 0x1
 BEGIN
     AUTOCHECKBOX    "自動更新",2106,16,12,150,12,WS_TABSTOP
-    LTEXT           "登入時檢查並安裝新版本",2301,16,25,170,10,SS_ENDELLIPSIS
+    LTEXT           "登入時檢查並安裝新版本",2301,16,25,172,10,SS_ENDELLIPSIS
     PUSHBUTTON      "檢查新版本",2107,192,17,64,14
-    CONTROL         "",2318,"msctls_progress32",PBS_SMOOTH | NOT WS_VISIBLE,16,38,240,4
-    LTEXT           "",2401,16,44,240,1
-    LTEXT           "重新部署",2311,16,53,150,10
-    LTEXT           "重新編譯輸入方案；打不出中文時會自動執行",2302,16,66,170,10
-    PUSHBUTTON      "重新部署",2108,192,58,64,14
+    CONTROL         "",2318,"msctls_progress32",PBS_SMOOTH | NOT WS_VISIBLE,16,37,240,6
+    LTEXT           "",2401,16,46,240,1
+    LTEXT           "重新部署",2311,16,53,130,10
+    LTEXT           "重新編譯輸入方案；異常時可重啟服務",2302,16,66,144,10
+    PUSHBUTTON      "重啟服務",2110,164,58,44,14
+    PUSHBUTTON      "重新部署",2108,212,58,44,14
     LTEXT           "",2402,16,85,240,1
     LTEXT           "使用者資料同步",2312,16,94,150,10
     LTEXT           "把詞庫與設定同步到 sync 資料夾",2303,16,107,170,10

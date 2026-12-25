@@ -59,11 +59,11 @@ const HOTKEY_HELP: i32 = 4100;
 const INLINE_PREEDIT: i32 = 4103;
 const PREVIEW_HINT: i32 = 4104;
 const AUTO_UPDATE: i32 = 2106;
+const UPDATE_BUTTON: i32 = 2107;
 const UPDATE_TEXT: i32 = 2301;
 const UPDATE_PROGRESS: i32 = 2318;
+const RESTART_SERVICE: i32 = 2110;
 const UNINSTALL: i32 = 2109;
-/// A status older than this is a finished or abandoned run, so the page shows its default text again.
-const UPDATE_STATUS_FRESH: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// Hairline dividers drawn as 1-unit-high statics filled with the separator color.
 const DIVIDERS: std::ops::RangeInclusive<i32> = 2401..=2405;
 /// Descriptions and hints shown in the secondary text color.
@@ -79,7 +79,17 @@ const SECONDARY_TEXT: [i32; 10] = [
     HOTKEYS,
     PREVIEW_HINT,
 ];
-const MAINTENANCE_BUTTONS: [i32; 8] = [2101, 2102, 2103, 2104, 2105, 2107, 2108, UNINSTALL];
+const MAINTENANCE_BUTTONS: [i32; 9] = [
+    2101,
+    2102,
+    2103,
+    2104,
+    2105,
+    UPDATE_BUTTON,
+    2108,
+    RESTART_SERVICE,
+    UNINSTALL,
+];
 const CHECKED_IMAGE: u32 = 2 << 12;
 const UNCHECKED_IMAGE: u32 = 1 << 12;
 /// ERROR_SUCCESS_REBOOT_REQUIRED: uninstall_weasel_rust.py removed everything but files programs still use.
@@ -104,8 +114,8 @@ const MAINTENANCE_ACTIONS: [(i32, &str); 7] = [
     (2103, "--open-logs"),
     (2104, "--sync"),
     (2105, "--dictionary"),
-    (2107, "--check-update"),
     (2108, "--redeploy"),
+    (RESTART_SERVICE, "--restart"),
 ];
 
 pub(crate) fn run(
@@ -698,9 +708,23 @@ unsafe extern "system" fn maintenance_proc(
                 uninstall(hwnd);
                 return 1;
             }
-            let Some(&(_, argument)) = MAINTENANCE_ACTIONS.iter().find(|(action, _)| *action == id)
-            else {
-                return 0;
+            let argument = if id == UPDATE_BUTTON {
+                let state = weasel_native_protocol::update::UpdateState::read_installed();
+                let view = weasel_native_protocol::update::UpdateState::settings_view(
+                    state.as_ref(),
+                    env!("WEASEL_BUILD_COMMIT"),
+                );
+                if !view.button_enabled {
+                    return 1;
+                }
+                view.button_action
+            } else {
+                let Some(&(_, argument)) =
+                    MAINTENANCE_ACTIONS.iter().find(|(action, _)| *action == id)
+                else {
+                    return 0;
+                };
+                argument
             };
             if let Err(error) = std::env::current_exe().and_then(|program| {
                 std::process::Command::new(program)
@@ -712,6 +736,8 @@ unsafe extern "system" fn maintenance_proc(
                 unsafe {
                     MessageBoxW(hwnd, text.as_ptr(), w!("小狼毫 Rust"), MB_OK | MB_ICONWARNING)
                 };
+            } else if id == UPDATE_BUTTON {
+                show_update_status(hwnd);
             }
         }
         _ => return 0,
@@ -813,27 +839,35 @@ fn run_uninstall() -> io::Result<i32> {
         .ok_or_else(|| io::Error::other("the removal was stopped"))
 }
 
-/// Mirrors installer\auto_update.py's progress next to the 檢查新版本 button.
+/// Mirrors installer\auto_update.py's structured progress next to the update button.
+/// Shows version + behind count + percentage while active, and hides the progress bar once done.
 fn show_update_status(hwnd: HWND) {
-    let status = crate::control::update_status_path().ok().and_then(|path| {
-        let age = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok()?.elapsed().ok()?;
-        if age > UPDATE_STATUS_FRESH {
-            return None;
-        }
-        let text = std::fs::read_to_string(path).ok()?;
-        let (percent, message) = text.trim_start_matches('\u{feff}').split_once('\t')?;
-        Some((percent.trim().parse::<isize>().ok()?, message.trim().to_owned()))
-    });
-    let (message, percent) = match status {
-        Some((percent, message)) => (message, percent),
-        None => ("登入時檢查並安裝新版本".to_owned(), -1),
-    };
-    let message = wide(&message);
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
+    }
+    use weasel_native_protocol::update::UpdateState;
+
+    let state = UpdateState::read_installed();
+    let view = UpdateState::settings_view(state.as_ref(), env!("WEASEL_BUILD_COMMIT"));
+    let message = wide(&view.status_text);
+    let button_label = wide(view.button_text);
     let bar = unsafe { GetDlgItem(hwnd, UPDATE_PROGRESS) };
+    let button = unsafe { GetDlgItem(hwnd, UPDATE_BUTTON) };
     unsafe {
         SetDlgItemTextW(hwnd, UPDATE_TEXT, message.as_ptr());
-        SendMessageW(bar, PBM_SETPOS, percent.max(0) as WPARAM, 0);
-        ShowWindow(bar, if percent >= 0 { SW_SHOW } else { SW_HIDE });
+        SetDlgItemTextW(hwnd, UPDATE_BUTTON, button_label.as_ptr());
+        EnableWindow(button, i32::from(view.button_enabled));
+        match view.progress_percent {
+            Some(percent) => {
+                SendMessageW(bar, PBM_SETPOS, percent as WPARAM, 0);
+                ShowWindow(bar, SW_SHOW);
+            }
+            None => {
+                SendMessageW(bar, PBM_SETPOS, 0, 0);
+                ShowWindow(bar, SW_HIDE);
+            }
+        }
     }
 }
 
