@@ -35,6 +35,7 @@ enum MenuAction {
     Program,
     Logs,
     CheckUpdate,
+    ApplyUpdate,
     Redeploy,
     Restart,
     RestartAndServe,
@@ -53,6 +54,7 @@ impl MenuAction {
             "--open-program" => Self::Program,
             "--open-logs" => Self::Logs,
             "--check-update" => Self::CheckUpdate,
+            "--apply-update" => Self::ApplyUpdate,
             "--redeploy" => Self::Redeploy,
             "--restart" => Self::Restart,
             control::RESTART_AND_SERVE => Self::RestartAndServe,
@@ -79,14 +81,61 @@ impl MenuAction {
                         .as_os_str(),
                 );
             }
-            Self::CheckUpdate => {
+            Self::CheckUpdate | Self::ApplyUpdate => {
                 use std::os::windows::process::CommandExt;
-                // A manual check runs even while sign-in auto-update is off; auto_update.py consumes this.
-                let marker =
-                    control::auto_update_disabled_marker()?.with_file_name("check-update-requested");
+                use weasel_native_protocol::update::UpdateState;
+
+                let apply = matches!(self, Self::ApplyUpdate);
+                let marker_name = if apply {
+                    "apply-update-requested"
+                } else {
+                    "check-only-requested"
+                };
+                // A manual request runs even while sign-in auto-update is off; auto_update.py consumes this.
+                let marker = control::auto_update_disabled_marker()?.with_file_name(marker_name);
                 std::fs::write(marker, b"")?;
+
                 let status = control::update_status_path()?;
-                std::fs::write(&status, "2\t準備檢查更新…")?;
+                let initial_msg = if apply {
+                    "準備開始更新…"
+                } else {
+                    "正在檢查更新…"
+                };
+                std::fs::write(&status, format!("5\t{initial_msg}"))?;
+
+                let existing = UpdateState::read_installed();
+                let current_short = env!("WEASEL_BUILD_COMMIT").to_owned();
+                let initial_state = UpdateState {
+                    phase: if apply { "updating" } else { "checking" }.to_owned(),
+                    percent: 5,
+                    message: initial_msg.to_owned(),
+                    installed_commit: existing
+                        .as_ref()
+                        .map(|s| s.installed_commit.clone())
+                        .unwrap_or_default(),
+                    installed_short: existing
+                        .as_ref()
+                        .filter(|s| !s.installed_short.is_empty())
+                        .map(|s| s.installed_short.clone())
+                        .unwrap_or(current_short),
+                    remote_commit: existing
+                        .as_ref()
+                        .map(|s| s.remote_commit.clone())
+                        .unwrap_or_default(),
+                    remote_short: existing
+                        .as_ref()
+                        .map(|s| s.remote_short.clone())
+                        .unwrap_or_default(),
+                    behind: existing.as_ref().map(|s| s.behind).unwrap_or(0),
+                    branch: existing
+                        .as_ref()
+                        .filter(|s| !s.branch.is_empty())
+                        .map(|s| s.branch.clone())
+                        .unwrap_or_else(|| "main".to_owned()),
+                    updated_at: UpdateState::now_unix_secs(),
+                };
+                let _ = initial_state.write_installed();
+
                 let schtasks = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_default())
                     .join(r"System32\schtasks.exe");
                 let started = std::process::Command::new(schtasks)
@@ -98,12 +147,20 @@ impl MenuAction {
                     .success();
                 if !started {
                     std::fs::write(&status, "-1\t尚未啟用自動更新")?;
+                    let failed = UpdateState {
+                        phase: "failed".to_owned(),
+                        percent: -1,
+                        message: "尚未啟用自動更新".to_owned(),
+                        updated_at: UpdateState::now_unix_secs(),
+                        ..initial_state
+                    };
+                    let _ = failed.write_installed();
+                    control::info(
+                        "尚未啟用自動更新。請以系統管理員執行 python installer\\enable_auto_update.py。",
+                    );
+                } else if apply {
+                    control::info("正在背景下載、建置並安裝更新，完成後會自動重啟。");
                 }
-                control::info(if started {
-                    "正在背景檢查更新，完成後會自動安裝並重新啟動。"
-                } else {
-                    "尚未啟用自動更新。請以系統管理員執行 python installer\\enable_auto_update.py。"
-                });
                 return Ok(());
             }
             _ => (),
@@ -173,7 +230,7 @@ impl MenuAction {
             }
             Self::CompileSelection => staged_settings::compile(&config),
             Self::Exit => control::stop(&config),
-            Self::Program | Self::CheckUpdate => unreachable!(),
+            Self::Program | Self::CheckUpdate | Self::ApplyUpdate => unreachable!(),
         }
     }
 }

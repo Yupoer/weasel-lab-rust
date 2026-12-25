@@ -6,9 +6,10 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::{ptr, rc::Rc};
 use weasel_native_protocol::menu::{
-    DEPLOY_DONE, DEPLOY_FAILED, DEPLOY_RUNNING, DEPLOY_STATUS, DEPLOY_STATUS_CLASS, MENU, MenuEntry,
-    RESIDENT_TRAY_CLASS, SHOW_TRAY_MENU,
+    DEPLOY_DONE, DEPLOY_FAILED, DEPLOY_RUNNING, DEPLOY_STATUS, DEPLOY_STATUS_CLASS,
+    RESIDENT_TRAY_CLASS, ResolvedMenuEntry, SHOW_TRAY_MENU, resolve_menu,
 };
+use weasel_native_protocol::update::UpdateState;
 use weasel_native_protocol::{PROFILE_NAME, TIP_CLSID};
 use windows::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, E_POINTER, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -326,10 +327,13 @@ impl ITfLangBarItemButton_Impl for Button_Impl {
 
     fn InitMenu(&self, menu: Ref<ITfMenu>) -> Result<()> {
         let menu = menu.ok()?;
-        for entry in MENU.iter() {
+        let state = UpdateState::read_installed();
+        for entry in resolve_menu(state.as_ref()) {
             let (id, flags, label) = match entry {
-                MenuEntry::Command { id, text, .. } => (*id, 0, text.encode_utf16().collect()),
-                MenuEntry::Separator => (0, TF_LBMENUF_SEPARATOR, Vec::new()),
+                ResolvedMenuEntry::Command { id, text, .. } => {
+                    (id, 0, text.encode_utf16().collect())
+                }
+                ResolvedMenuEntry::Separator => (0, TF_LBMENUF_SEPARATOR, Vec::new()),
             };
             unsafe {
                 menu.AddMenuItem(
@@ -346,12 +350,13 @@ impl ITfLangBarItemButton_Impl for Button_Impl {
     }
 
     fn OnMenuSelect(&self, id: u32) -> Result<()> {
-        let argument = MENU
-            .iter()
+        let state = UpdateState::read_installed();
+        let argument = resolve_menu(state.as_ref())
+            .into_iter()
             .find_map(|entry| match entry {
-                MenuEntry::Command {
+                ResolvedMenuEntry::Command {
                     id: item, argument, ..
-                } if *item == id => Some(*argument),
+                } if item == id => Some(argument),
                 _ => None,
             })
             .ok_or(E_INVALIDARG)?;
