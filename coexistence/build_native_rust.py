@@ -41,7 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     prior_target = os.environ.get("CARGO_TARGET_DIR")
     prior_flags = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
     try:
-        for package, image, artifact, features in targets:
+        for index, (package, image, artifact, features) in enumerate(targets, start=1):
+            print(f"[build-step {index}/4] {package}", flush=True)
             pkg_root = ROOT / "rust" / package
             target_dir = pkg_root / "target"
             env = os.environ.copy()
@@ -60,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"Release build failed for {package}.")
             shutil.copy2(target_dir / "release" / image, output / artifact)
 
+        print("[build-step 4/4] native-tip-x86", flush=True)
         env = os.environ.copy()
         tip_target_dir = ROOT / "rust" / "native-tip" / "target"
         env["CARGO_TARGET_DIR"] = str(tip_target_dir)

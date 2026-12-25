@@ -165,6 +165,56 @@ class Updater:
         except Exception:
             return 1
 
+    def invoke_build_with_progress(
+        self,
+        cmd: list[str],
+        env: dict[str, str],
+        installed_short: str,
+        remote_short: str,
+        branch: str,
+        behind: int,
+    ) -> None:
+        step_map = {
+            "[build-step 1/4]": (22, "建置輸入法服務中…"),
+            "[build-step 2/4]": (36, "建置 64 位元輸入法中…"),
+            "[build-step 3/4]": (48, "建置註冊工具中…"),
+            "[build-step 4/4]": (58, "建置 32 位元輸入法中…"),
+        }
+        err_path = self.log_dir / "step.err"
+        with err_path.open("wb") as err_f:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=err_f,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                creationflags=win_utils.CREATE_NO_WINDOW,
+            )
+            assert proc.stdout is not None
+            with self.log_path.open("a", encoding="utf-8") as log:
+                for line in proc.stdout:
+                    log.write(line)
+                    for prefix, (pct, label) in step_map.items():
+                        if line.startswith(prefix):
+                            self.set_progress(
+                                pct,
+                                f"{label}（{installed_short} -> {remote_short}，落後 {branch} {behind} 個版本）",
+                                phase="updating",
+                            )
+                            break
+            exit_code = proc.wait()
+        err_text = err_path.read_text(encoding="utf-8", errors="replace") if err_path.is_file() else ""
+        if err_text:
+            with self.log_path.open("a", encoding="utf-8") as log:
+                log.write(err_text)
+                if not err_text.endswith("\n"):
+                    log.write("\n")
+        if exit_code != 0:
+            raise RuntimeError(f"build failed (exit {exit_code}); see {self.log_path}")
+
     def run(self, *, force: bool = False, check_only: bool = False) -> int:
         check_req = self.user_root / "check-update-requested"
         check_only_req = self.user_root / "check-only-requested"
@@ -178,9 +228,10 @@ class Updater:
         for marker in (check_req, check_only_req, apply_req):
             marker.unlink(missing_ok=True)
 
-        if not force and not manual and disabled_marker.is_file():
-            self.write_log("auto-update is turned off; skipped this sign-in")
-            return 0
+        auto_disabled = disabled_marker.is_file()
+        # Even when automatic installation is disabled, a sign-in run performs a fast read-only
+        # check so the right-click menu can advertise available updates without installing them.
+        effective_check_only = manual_check_only or (auto_disabled and not force and not manual_apply)
 
         config = win_utils.load_json(self.config_path)
         source = Path(config["Source"])
@@ -243,7 +294,7 @@ class Updater:
                 self.send_notification(f"目前已是最新版（{short}），落後 {branch} 0 個版本。")
             return 0
 
-        if manual_check_only and not force and not manual_apply:
+        if effective_check_only and not force and not manual_apply:
             self.write_log(f"update available: {installed_short} -> {short} ({behind} commits behind {branch})")
             self.set_progress(
                 100,
@@ -254,7 +305,10 @@ class Updater:
                 behind=behind,
                 branch=branch,
             )
-            self.send_notification(f"發現新版 {short}（目前 {installed_short}，落後 {branch} {behind} 個版本）。")
+            if manual:
+                self.send_notification(
+                    f"發現新版 {short}（目前 {installed_short}，落後 {branch} {behind} 個版本），可從右鍵選單或設定點擊更新。"
+                )
             return 0
 
         self.write_log(f"updating to {remote} (behind {behind} on {branch})")
@@ -278,21 +332,28 @@ class Updater:
         self.invoke_step("git clean", [git, "-C", str(source), "clean", "--quiet", "-fd"], env=env)
 
         python_exe = str(Path(sys.executable).resolve())
-        self.set_progress(25, f"建置中（{installed_short} -> {short}，約需數分鐘）…", phase="updating")
-        self.invoke_step(
-            "build",
+        self.set_progress(
+            20,
+            f"開始建置（{installed_short} -> {short}，落後 {branch} {behind} 個版本）…",
+            phase="updating",
+        )
+        self.invoke_build_with_progress(
             [python_exe, str(source / "coexistence" / "build_native_rust.py")],
-            env=env,
+            env,
+            installed_short,
+            short,
+            branch,
+            behind,
         )
 
         thumbprint = win_utils.find_code_signing_cert_thumbprint()
         if thumbprint:
-            self.set_progress(62, "簽署輸入法元件中…", phase="updating")
+            self.set_progress(68, "簽署輸入法元件中…", phase="updating")
             for arch in ("x64", "x86"):
                 dll = source / ".audit" / "native-release" / arch / "weasel_rust_tip.dll"
                 win_utils.sign_pe_file(dll, thumbprint)
 
-        self.set_progress(72, "封裝更新檔中…", phase="updating")
+        self.set_progress(75, "封裝更新檔中…", phase="updating")
         packages = self.root / "packages"
         package = packages / short
         if package.exists():
