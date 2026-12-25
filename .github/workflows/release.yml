@@ -22,36 +22,116 @@ jobs:
       # It is not bundled: Setup.exe downloads it and checks this hash.
       MODEL_TAG: model-weasel-tw-1
       MODEL_SHA256: 3b7e35853baa385da7ee7048be141ee05135ce1fde84b54dfb6db23ea3946ad5
+      # Official Windows 64-bit embeddable Python bundled inside Setup.exe so users need zero prerequisites.
+      PYTHON_EMBED_URL: https://www.python.org/ftp/python/3.13.12/python-3.13.12-embed-amd64.zip
+      PYTHON_EMBED_SHA256: 76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0
     steps:
       - uses: actions/checkout@v4
 
       - name: Add the 32-bit Rust target
         run: rustup target add i686-pc-windows-msvc
 
-      - name: Fetch librime and the shared schemas
+      - name: Fetch librime, shared schemas, and embeddable Python
+        shell: python
         run: |
-          gh release download $env:BASE_TAG --pattern '*-win64.zip' --dir "$env:RUNNER_TEMP\base"
-          $zip = Get-ChildItem "$env:RUNNER_TEMP\base\*-win64.zip"
-          if ((Get-FileHash $zip).Hash -ne $env:BASE_SHA256) { throw "Unexpected base archive: $($zip.Name)" }
-          Expand-Archive $zip "$env:RUNNER_TEMP\base\x"
-          $program = Get-ChildItem "$env:RUNNER_TEMP\base\x" -Recurse -Filter rime.dll | Select-Object -First 1 | Split-Path
-          "RIME_DLL=$program\rime.dll" >> $env:GITHUB_ENV
-          "SHARED_DATA=$program\data" >> $env:GITHUB_ENV
+          import hashlib, os, pathlib, subprocess, urllib.request, zipfile
+
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          base_dir = temp / "base"
+          base_dir.mkdir(parents=True, exist_ok=True)
+          subprocess.run(
+              ["gh", "release", "download", os.environ["BASE_TAG"], "--pattern", "*-win64.zip", "--dir", str(base_dir)],
+              check=True,
+          )
+          zips = list(base_dir.glob("*-win64.zip"))
+          assert len(zips) == 1, f"Expected one base zip, found {zips}"
+          base_zip = zips[0]
+          digest = hashlib.sha256(base_zip.read_bytes()).hexdigest().lower()
+          assert digest == os.environ["BASE_SHA256"].lower(), f"Unexpected base archive hash: {digest}"
+          extract_dir = base_dir / "x"
+          with zipfile.ZipFile(base_zip) as zf:
+              zf.extractall(extract_dir)
+          rime_dll = next(extract_dir.rglob("rime.dll"))
+          program = rime_dll.parent
+
+          py_zip = temp / "python-embed.zip"
+          urllib.request.urlretrieve(os.environ["PYTHON_EMBED_URL"], py_zip)
+          py_digest = hashlib.sha256(py_zip.read_bytes()).hexdigest().lower()
+          assert py_digest == os.environ["PYTHON_EMBED_SHA256"].lower(), f"Unexpected Python embed hash: {py_digest}"
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"RIME_DLL={program / 'rime.dll'}\n")
+              env_file.write(f"SHARED_DATA={program / 'data'}\n")
+              env_file.write(f"PYTHON_EMBED={py_zip}\n")
 
       - name: Build
-        run: ./coexistence/Build-NativeRust.ps1
+        run: python coexistence/build_native_rust.py
 
       - name: Install Inno Setup
         run: if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
 
       - name: Package
+        shell: python
         run: |
-          ./coexistence/New-RustPackage.ps1 -RimeDll $env:RIME_DLL -Output "$env:RUNNER_TEMP\package"
-          ./installer/New-RustRelease.ps1 -Version "$env:GITHUB_REF_NAME" -Package "$env:RUNNER_TEMP\package" `
-            -Shared $env:SHARED_DATA -OutDir "$env:RUNNER_TEMP\release" `
-            -ModelUrl "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:MODEL_TAG/weasel-tw.gram" -ModelSha256 $env:MODEL_SHA256
+          import os, pathlib, subprocess, sys
+
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          package_dir = temp / "package"
+          release_dir = temp / "release"
+          subprocess.run(
+              [
+                  sys.executable,
+                  "coexistence/new_rust_package.py",
+                  "--rime-dll",
+                  os.environ["RIME_DLL"],
+                  "--output",
+                  str(package_dir),
+              ],
+              check=True,
+          )
+          model_url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{os.environ['MODEL_TAG']}/weasel-tw.gram"
+          subprocess.run(
+              [
+                  sys.executable,
+                  "installer/new_rust_release.py",
+                  "--version",
+                  os.environ["GITHUB_REF_NAME"],
+                  "--package",
+                  str(package_dir),
+                  "--shared",
+                  os.environ["SHARED_DATA"],
+                  "--out-dir",
+                  str(release_dir),
+                  "--model-url",
+                  model_url,
+                  "--model-sha256",
+                  os.environ["MODEL_SHA256"],
+                  "--python-embed",
+                  os.environ["PYTHON_EMBED"],
+              ],
+              check=True,
+          )
 
       - name: Publish
+        shell: python
         run: |
-          gh release create $env:GITHUB_REF_NAME --verify-tag --generate-notes --title "小狼毫 Rust Lab $env:GITHUB_REF_NAME" `
-            (Get-ChildItem "$env:RUNNER_TEMP\release\*-setup.exe*").FullName
+          import os, pathlib, subprocess
+
+          release_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release"
+          assets = [str(p) for p in sorted(release_dir.glob("*-setup.exe*"))]
+          assert assets, "No setup artifacts produced"
+          tag = os.environ["GITHUB_REF_NAME"]
+          subprocess.run(
+              [
+                  "gh",
+                  "release",
+                  "create",
+                  tag,
+                  "--verify-tag",
+                  "--generate-notes",
+                  "--title",
+                  f"小狼毫 Rust Lab {tag}",
+                  *assets,
+              ],
+              check=True,
+          )

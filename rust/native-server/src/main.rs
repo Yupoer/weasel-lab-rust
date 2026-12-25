@@ -21,7 +21,7 @@ mod staged_settings;
 #[cfg(windows)]
 mod tray;
 
-/// Scheduled task registered by installer\enable-auto-update.ps1.
+/// Scheduled task registered by installer\enable_auto_update.py.
 #[cfg(windows)]
 const AUTO_UPDATE_TASK: &str = "WeaselRustAutoUpdate";
 
@@ -81,7 +81,7 @@ impl MenuAction {
             }
             Self::CheckUpdate => {
                 use std::os::windows::process::CommandExt;
-                // A manual check runs even while sign-in auto-update is off; auto-update.ps1 consumes this.
+                // A manual check runs even while sign-in auto-update is off; auto_update.py consumes this.
                 let marker =
                     control::auto_update_disabled_marker()?.with_file_name("check-update-requested");
                 std::fs::write(marker, b"")?;
@@ -102,7 +102,7 @@ impl MenuAction {
                 control::info(if started {
                     "正在背景檢查更新，完成後會自動安裝並重新啟動。"
                 } else {
-                    "尚未啟用自動更新。請以系統管理員執行 installer\\enable-auto-update.ps1。"
+                    "尚未啟用自動更新。請以系統管理員執行 python installer\\enable_auto_update.py。"
                 });
                 return Ok(());
             }
