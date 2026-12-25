@@ -82,7 +82,7 @@ const SECONDARY_TEXT: [i32; 10] = [
 const MAINTENANCE_BUTTONS: [i32; 8] = [2101, 2102, 2103, 2104, 2105, 2107, 2108, UNINSTALL];
 const CHECKED_IMAGE: u32 = 2 << 12;
 const UNCHECKED_IMAGE: u32 = 1 << 12;
-/// ERROR_SUCCESS_REBOOT_REQUIRED: uninstall-weasel-rust.ps1 removed everything but files programs still use.
+/// ERROR_SUCCESS_REBOOT_REQUIRED: uninstall_weasel_rust.py removed everything but files programs still use.
 const RESTART_NEEDED: i32 = 3010;
 /// ERROR_CANCELLED: the Windows permission prompt was declined.
 const CANCELLED: i32 = 1223;
@@ -719,7 +719,7 @@ unsafe extern "system" fn maintenance_proc(
     1
 }
 
-/// 移除輸入法: asks first, then runs uninstall-weasel-rust.ps1 from the program folder and reports how it ended.
+/// 移除輸入法: asks first, then runs uninstall_weasel_rust.py from the program folder and reports how it ended.
 /// The window stays hidden meanwhile; the script asks for the administrator permission itself.
 fn uninstall(page: HWND) {
     let data = std::env::var("LOCALAPPDATA").map_or_else(
@@ -779,15 +779,33 @@ fn uninstall(page: HWND) {
     }
 }
 
+/// Resolves Python for installed runtime scripts: bundled `<exe_dir>\python\python.exe` first,
+/// then `py.exe -3`, then `python.exe` on PATH.
+fn python_command() -> io::Result<(std::path::PathBuf, Vec<&'static str>)> {
+    let bundled = std::env::current_exe()?
+        .parent()
+        .map(|dir| dir.join("python").join("python.exe"));
+    if let Some(bundled) = bundled
+        && bundled.is_file()
+    {
+        return Ok((bundled, Vec::new()));
+    }
+    let py_launcher = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_default())
+        .join("py.exe");
+    if py_launcher.is_file() {
+        return Ok((py_launcher, vec!["-3"]));
+    }
+    Ok((std::path::PathBuf::from("python.exe"), Vec::new()))
+}
+
 /// Waits for the script and returns its exit code.
 fn run_uninstall() -> io::Result<i32> {
-    let script = std::env::current_exe()?.with_file_name("uninstall-weasel-rust.ps1");
+    let script = std::env::current_exe()?.with_file_name("uninstall_weasel_rust.py");
     std::fs::metadata(&script)?;
     crate::control::info("正在移除小狼毫 Rust，完成後會再通知。");
-    let powershell = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_default())
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    std::process::Command::new(powershell)
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+    let (python, prefix_args) = python_command()?;
+    std::process::Command::new(python)
+        .args(prefix_args)
         .arg(script)
         .creation_flags(CREATE_NO_WINDOW)
         .status()?
@@ -795,7 +813,7 @@ fn run_uninstall() -> io::Result<i32> {
         .ok_or_else(|| io::Error::other("the removal was stopped"))
 }
 
-/// Mirrors installer\auto-update.ps1's progress next to the 檢查新版本 button.
+/// Mirrors installer\auto_update.py's progress next to the 檢查新版本 button.
 fn show_update_status(hwnd: HWND) {
     let status = crate::control::update_status_path().ok().and_then(|path| {
         let age = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok()?.elapsed().ok()?;

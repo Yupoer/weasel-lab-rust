@@ -1,6 +1,7 @@
-﻿; Wraps the release layout built by New-RustRelease.ps1 into one Setup.exe.
+﻿; Wraps the release layout built by new_rust_release.py into one self-contained Setup.exe.
 ; Compiled with: ISCC /DVersion=v0.1.1 /DSource=<release layout dir> /DOutDir=<dir> /DModelUrl=<url> /DModelSha256=<hash> setup.iss
-; Runs unelevated on purpose: the PowerShell steps refuse an elevated shell and the machine step raises its own single
+; Bundles an embeddable Python runtime so users never need to install Python separately.
+; Runs unelevated on purpose: the Python steps refuse an elevated shell and the machine step raises its own single
 ; UAC prompt. This file is UTF-8 with a BOM so the Traditional Chinese text compiles correctly.
 [Setup]
 AppName=Weasel Rust Lab
@@ -46,21 +47,23 @@ begin
   Download.ShowBaseNameInsteadOfUrl := True;
 end;
 
-// Runs one installer\Install-WeaselRust.ps1 step. The output goes to an ANSI log (the code page
-// LoadStringFromFile reads) so an error text stays readable; the caller reads the log back on failure.
+// Runs one installer\install_weasel_rust.py step with the bundled embeddable Python runtime.
+// When the target PC lacks Python 3.10+, --python-runtime installs the bundled runtime beside the program.
 function RunStep(const Step: String; const Model: Boolean): Boolean;
 var
-  payload, log, args: String;
+  payload, log, pythonExe, args: String;
   code: Integer;
 begin
   payload := ExpandConstant('{tmp}\payload');
   log := ExpandConstant('{tmp}\install.log');
-  args := '-PackageRoot ''' + payload + '\package'' -SharedSource ''' + payload + '\shared'' -UserSource ''' + payload + '\seed\user'' -Step ' + Step;
-  if Model then args := args + ' -ModelSource ''' + payload + '\model''';
-  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -ExecutionPolicy Bypass -Command "try { & ''' + payload + '\installer\Install-WeaselRust.ps1'' ' + args +
-    ' *>&1 | Out-File -Encoding Default ''' + log + ''' } catch { $_.Exception.Message | Out-File -Append -Encoding Default ''' +
-    log + '''; exit 1 }"', '', SW_HIDE, ewWaitUntilTerminated, code) and (code = 0);
+  pythonExe := payload + '\python\python.exe';
+  args := '"' + payload + '\installer\install_weasel_rust.py" --package-root "' + payload +
+    '\package" --shared-source "' + payload + '\shared" --user-source "' + payload +
+    '\seed\user" --python-runtime "' + payload + '\python" --step ' + Step +
+    ' --log-file "' + log + '"';
+  if Model then args := args + ' --model-source "' + payload + '\model"';
+  DeleteFile(log);
+  Result := Exec(pythonExe, args, '', SW_HIDE, ewWaitUntilTerminated, code) and (code = 0);
 end;
 
 function StepError(const Title: String): String;
