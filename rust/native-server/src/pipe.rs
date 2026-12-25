@@ -219,7 +219,7 @@ impl Pipe {
     }
 }
 
-/// The program image a path stands for. update-rust-machine.ps1 moves a running image into
+/// The program image a path stands for. update_rust_machine.py moves a running image into
 /// `<program>\rollback-YYYYMMDD-HHMMSS`, so a server started before an update and a client
 /// started after it are still the same installation.
 fn installed_image(path: &Path) -> PathBuf {
