@@ -35,6 +35,28 @@ impl KeyMessage {
         }
     }
 
+    pub(crate) fn is_release(self) -> bool {
+        self.release
+    }
+
+    /// True on a key-down for a basic Latin letter (A-Z), used for privacy-safe fault logging.
+    pub(crate) fn is_letter_down(self) -> bool {
+        !self.release && (0x41..=0x5a).contains(&self.vkey)
+    }
+
+    /// Coarse key category for diagnostics without recording typed text.
+    pub(crate) fn key_class(self) -> &'static str {
+        match self.vkey {
+            0x41..=0x5a => "letter",
+            0x30..=0x39 | 0x60..=0x69 => "digit",
+            0x20 => "space",
+            0x0d => "enter",
+            0x08 => "backspace",
+            0x10..=0x12 | 0x14 | 0x5b | 0x5c | 0xa0..=0xa5 => "modifier",
+            _ => "other",
+        }
+    }
+
     pub(crate) fn request(self) -> Option<Request> {
         if self.vkey == 0x14 {
             return (self.release || self.data & (1 << 30) == 0).then_some(Request::Disarm);
