@@ -99,7 +99,10 @@ fn append_rotating_line(path: &Path, max_bytes: u64, line: &str) -> io::Result<(
         let _ = fs::rename(path, &backup);
     }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{line}")
+    let mut record = String::with_capacity(line.len() + 1);
+    record.push_str(line);
+    record.push('\n');
+    file.write_all(record.as_bytes())
 }
 
 #[cfg(not(test))]

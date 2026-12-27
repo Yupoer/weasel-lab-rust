@@ -3,8 +3,9 @@ use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::ptr;
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,14 +17,16 @@ use weasel_native_protocol::{
 use weasel_rime_engine::deploy::Changes;
 use weasel_rime_engine::settings::INLINE_PREEDIT_CHOICE;
 use weasel_rime_engine::{Config as RimeConfig, DataMode, Engine, KeyEvent, Session};
-use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, NTSTATUS, SYSTEMTIME,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread,
+    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThread,
     MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, ProcessMemoryPriority, SetPriorityClass,
     SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
@@ -247,14 +250,35 @@ enum SettingsReload {
     PreparedBuild(u64),
 }
 
+/// Reserves a session-local single-instance lock before loading Rime, so a duplicate server
+/// fails immediately without exposing the named pipe while dictionaries are still warming up.
+fn reserve_instance(pipe_name: &[u16]) -> io::Result<OwnedHandle> {
+    let raw = String::from_utf16_lossy(pipe_name.strip_suffix(&[0]).unwrap_or(pipe_name));
+    let suffix = raw
+        .strip_prefix(r"\\.\pipe\")
+        .unwrap_or(&raw)
+        .replace('\\', "_");
+    let mutex_name: Vec<u16> = format!(r"Local\{suffix}.Instance")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let handle = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "another Weasel Rust server is already running",
+        ));
+    }
+    Ok(guard)
+}
+
 pub(crate) fn run(config: Config) -> io::Result<()> {
     let name = pipe_name()?;
-    let first = Pipe::first(&name).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("could not reserve the Weasel Rust pipe: {error}"),
-        )
-    })?;
+    let _instance = reserve_instance(&name)?;
     raise_priority();
     if matches!(config.mode, DataMode::Deploy) {
         stabilize_shared_config_times(&config.shared)?;
@@ -280,6 +304,22 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
     let mut colors = frontend
         .as_mut()
         .map_or_else(PanelColors::default, frontend::palette);
+
+    let has_schema = schema_loaded(&engine);
+    // Warm dictionaries and the grammar model before creating the pipe so clients never connect
+    // and time out in Request::Open (ERROR_TIMEOUT / os error 258) while startup is still loading.
+    let mut resident = if has_schema {
+        resident_session(&engine)
+    } else {
+        None
+    };
+
+    let first = Pipe::first(&name).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not reserve the Weasel Rust pipe: {error}"),
+        )
+    })?;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("rime-listener".into())
@@ -374,9 +414,8 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             .map_or_else(PanelColors::default, frontend::palette);
         result
     };
-    let mut resident = None;
     let mut health = Health::default();
-    if !schema_loaded(&engine) {
+    if !has_schema {
         crate::tray::deploy_status(weasel_native_protocol::menu::DEPLOY_RUNNING);
         let result = redeploy(
             &mut sessions,
@@ -386,8 +425,6 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             Rebuild::Always,
         );
         health.record("輸入法啟動時沒有載入輸入方案", result);
-    } else {
-        resident = resident_session(&engine);
     }
     for event in rx {
         match event {
@@ -801,7 +838,7 @@ impl Health {
                     "Automatic repair skipped: redeploy cooldown active"
                 );
                 notify(
-                    "自動重新部署後仍無法輸入中文。請重新啟動輸入法服務，或到「輸入法設定」的「維護」開啟 Log 資料夾查看原因。".into(),
+                    "自動重新部署後仍無法輸入中文。請重新啟動輸入法服務，或到「輸入法設定」的「錯誤日誌」查看原因。".into(),
                     true,
                 );
             }

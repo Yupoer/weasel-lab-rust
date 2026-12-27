@@ -64,12 +64,12 @@ def main() -> int:
         raise RuntimeError("Unexpected Rust Rime data root.")
 
     python_exe = win_utils.find_python(HERE)
-    ensure_signin_task(python_exe)
 
     servers = win_utils.list_processes("weasel-native-server.exe", session_id=session)
     if servers:
         if len(servers) != 1 or servers[0].image_path.lower() != str(program).lower():
             raise RuntimeError("Unexpected Rust server already running.")
+        ensure_signin_task(python_exe)
         return 0
 
     logs.mkdir(parents=True, exist_ok=True)
@@ -84,6 +84,8 @@ def main() -> int:
             stderr=err_file,
             creationflags=win_utils.CREATE_NO_WINDOW,
         )
+    # Wait for the server to start before running schtasks.exe so cold-boot Task Scheduler
+    # queries never delay launching the IME server.
     for _ in range(40):
         exit_code = proc.poll()
         if exit_code is not None:
@@ -92,6 +94,7 @@ def main() -> int:
             content = out_path.read_text(encoding="utf-8", errors="replace")
             if READY_PATTERN.search(content):
                 print(f"Rust server ready, PID {proc.pid}")
+                ensure_signin_task(python_exe)
                 return 0
         time.sleep(0.25)
     raise RuntimeError(f"Rust server has not signaled readiness; see {err_path}.")
