@@ -332,11 +332,12 @@ impl Tip_Impl {
         target.last_test.set(None);
 
         let eaten = if let Some(reason) = non_editable_reason(context) {
-            trace!("key in a read-only context ({reason})");
-            if message.is_letter_down() {
+            trace!("key in a read-only context ({})", reason.label());
+            if reason.is_fault() && message.is_letter_down() {
                 fault!(
                     "key-non-editable",
-                    "letter bypassed TIP (test={test}): context not editable ({reason})"
+                    "letter bypassed TIP (test={test}): context not editable ({})",
+                    reason.label()
                 );
             }
             self.shared.abort(&target);
@@ -573,28 +574,68 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonEditableReason {
+    GetStatusFailed,
+    ReadonlyLoading,
+    Readonly,
+    Loading,
+    KeyboardDisabled,
+    EmptyContext,
+}
+
+impl NonEditableReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::GetStatusFailed => "GetStatus-failed",
+            Self::ReadonlyLoading => "TF_SD_READONLY|TF_SD_LOADING",
+            Self::Readonly => "TF_SD_READONLY",
+            Self::Loading => "TF_SD_LOADING",
+            Self::KeyboardDisabled => "KEYBOARD_DISABLED",
+            Self::EmptyContext => "EMPTYCONTEXT",
+        }
+    }
+
+    /// Browsers and Electron apps routinely keep a `TF_SD_READONLY` / `KEYBOARD_DISABLED` /
+    /// `EMPTYCONTEXT` TSF document focused whenever the user is outside a text field (reading a
+    /// web page, pressing Ctrl+C/Ctrl+T, or using media hotkeys). Only genuinely abnormal states
+    /// belong in the always-on fault log.
+    fn is_fault(self) -> bool {
+        matches!(
+            self,
+            Self::GetStatusFailed | Self::Loading | Self::ReadonlyLoading
+        )
+    }
+}
+
 fn editable(context: &ITfContext) -> bool {
     non_editable_reason(context).is_none()
 }
 
-fn non_editable_reason(context: &ITfContext) -> Option<&'static str> {
+fn non_editable_reason(context: &ITfContext) -> Option<NonEditableReason> {
     let Ok(status) = (unsafe { context.GetStatus() }) else {
-        return Some("GetStatus-failed");
+        return Some(NonEditableReason::GetStatusFailed);
     };
     let readonly = status.dwDynamicFlags & TF_SD_READONLY != 0;
     let loading = status.dwDynamicFlags & TF_SD_LOADING != 0;
     match (readonly, loading) {
-        (true, true) => return Some("TF_SD_READONLY|TF_SD_LOADING"),
-        (true, false) => return Some("TF_SD_READONLY"),
-        (false, true) => return Some("TF_SD_LOADING"),
+        (true, true) => return Some(NonEditableReason::ReadonlyLoading),
+        (true, false) => return Some(NonEditableReason::Readonly),
+        (false, true) => return Some(NonEditableReason::Loading),
         (false, false) => {}
     }
     let Ok(compartments) = context.cast::<ITfCompartmentMgr>() else {
         return None;
     };
-    for (guid, label) in [
-        (GUID_COMPARTMENT_KEYBOARD_DISABLED, "KEYBOARD_DISABLED"),
-        (GUID_COMPARTMENT_EMPTYCONTEXT, "EMPTYCONTEXT"),
+    for (guid, reason) in [
+        (
+            GUID_COMPARTMENT_KEYBOARD_DISABLED,
+            NonEditableReason::KeyboardDisabled,
+        ),
+        (
+            GUID_COMPARTMENT_EMPTYCONTEXT,
+            NonEditableReason::EmptyContext,
+        ),
     ] {
         if unsafe {
             compartments
@@ -605,7 +646,7 @@ fn non_editable_reason(context: &ITfContext) -> Option<&'static str> {
         .and_then(|value| i32::try_from(&value).ok())
         .is_some_and(|disabled| disabled != 0)
         {
-            return Some(label);
+            return Some(reason);
         }
     }
     None
@@ -769,5 +810,20 @@ impl ITfTextLayoutSink_Impl for Tip_Impl {
             edit::reposition(&target, id)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NonEditableReason;
+
+    #[test]
+    fn normal_readonly_contexts_are_not_faults() {
+        assert!(!NonEditableReason::Readonly.is_fault());
+        assert!(!NonEditableReason::KeyboardDisabled.is_fault());
+        assert!(!NonEditableReason::EmptyContext.is_fault());
+        assert!(NonEditableReason::GetStatusFailed.is_fault());
+        assert!(NonEditableReason::Loading.is_fault());
+        assert!(NonEditableReason::ReadonlyLoading.is_fault());
     }
 }

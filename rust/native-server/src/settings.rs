@@ -1,6 +1,8 @@
+mod error_log;
 mod preview;
 
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::{io, ptr};
 
 use weasel_native_protocol::PanelColors;
@@ -8,31 +10,34 @@ use weasel_rime_engine::settings::{Schema, Settings, SettingsDeployment};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_3DLIGHT, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FW_SEMIBOLD, FillRect, FillRgn, FrameRgn,
-    GetStockObject, GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect, MapWindowPoints, OPAQUE,
-    SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, WHITE_BRUSH,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FW_NORMAL, FW_SEMIBOLD, FillRect, FillRgn,
+    FrameRgn, GetStockObject, GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect,
+    MapWindowPoints, OPAQUE, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    WHITE_BRUSH,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, BST_UNCHECKED, CheckDlgButton, DRAWITEMSTRUCT, ICC_LISTVIEW_CLASSES,
-    INITCOMMONCONTROLSEX, ICC_PROGRESS_CLASS, InitCommonControlsEx, PBM_SETPOS, IsDlgButtonChecked, LVCF_TEXT, LVCF_WIDTH,
-    LVCOLUMNW, LVIF_TEXT, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETITEMSTATE,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMSTATE, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT, MEASUREITEMSTRUCT,
-    NMHDR, NMLISTVIEW, ODS_FOCUS, ODS_SELECTED, ILC_COLOR32, ImageList_Create, LVM_SETIMAGELIST,
-    LVS_EX_DOUBLEBUFFER, LVSIL_SMALL, SetWindowTheme,
+    BST_CHECKED, BST_UNCHECKED, CheckDlgButton, DRAWITEMSTRUCT, EM_SCROLLCARET, EM_SETLIMITTEXT,
+    EM_SETSEL, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ILC_COLOR32, INITCOMMONCONTROLSEX,
+    ImageList_Create, InitCommonControlsEx, IsDlgButtonChecked, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
+    LVIF_TEXT, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETITEMSTATE, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
+    LVM_SETITEMSTATE, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVSIL_SMALL, MEASUREITEMSTRUCT, NMHDR, NMLISTVIEW, ODS_FOCUS, ODS_SELECTED, PBM_SETPOS,
+    SetWindowTheme,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, CreateDialogParamW, GetDlgCtrlID, DLGPROC, DialogBoxParamW, EndDialog, GWLP_USERDATA,
-    GetClientRect, GetDlgItem, GetParent, GetWindowLongPtrW, GetWindowRect, HWND_TOP, IDCANCEL, IDOK, IDYES,
-    LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, MB_YESNO, MessageBoxW,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORDLG, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETMINMAXINFO,
-    WM_INITDIALOG, WM_MEASUREITEM, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_TIMER,
+    BN_CLICKED, CreateDialogParamW, DLGPROC, DialogBoxParamW, EndDialog, GWLP_USERDATA,
+    GetClientRect, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW, GetWindowRect, HWND_TOP,
+    IDCANCEL, IDOK, IDYES, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, MB_DEFBUTTON2,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO,
+    MessageBoxW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW,
+    SendMessageW, SetDlgItemTextW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_COPY, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETMINMAXINFO, WM_INITDIALOG, WM_MEASUREITEM, WM_NOTIFY,
+    WM_SETFONT, WM_SIZE, WM_TIMER,
 };
 use windows_sys::core::w;
 
@@ -46,6 +51,7 @@ const HOST: usize = 200;
 const SWITCHER: usize = 129;
 const APPEARANCE: usize = 130;
 const MAINTENANCE: usize = 201;
+const ERROR_LOG: usize = 202;
 const NAVIGATION: i32 = 2000;
 const TITLE: i32 = 2001;
 const PAGE_AREA: i32 = 2002;
@@ -64,10 +70,17 @@ const UPDATE_TEXT: i32 = 2301;
 const UPDATE_PROGRESS: i32 = 2318;
 const RESTART_SERVICE: i32 = 2110;
 const UNINSTALL: i32 = 2109;
+const ERROR_LOG_SUMMARY: i32 = 2501;
+const ERROR_LOG_TEXT: i32 = 2502;
+const ERROR_LOG_REFRESH: i32 = 2503;
+const ERROR_LOG_COPY: i32 = 2504;
+const ERROR_LOG_CLEAR: i32 = 2505;
+const ERROR_LOG_OPEN_FOLDER: i32 = 2506;
+const WM_REFRESH_ERROR_LOG: u32 = WM_APP + 10;
 /// Hairline dividers drawn as 1-unit-high statics filled with the separator color.
 const DIVIDERS: std::ops::RangeInclusive<i32> = 2401..=2405;
 /// Descriptions and hints shown in the secondary text color.
-const SECONDARY_TEXT: [i32; 10] = [
+const SECONDARY_TEXT: [i32; 11] = [
     2315,
     2317,
     2301,
@@ -75,6 +88,7 @@ const SECONDARY_TEXT: [i32; 10] = [
     2303,
     2304,
     2310,
+    ERROR_LOG_SUMMARY,
     SCHEMA_DESCRIPTION,
     HOTKEYS,
     PREVIEW_HINT,
@@ -96,7 +110,7 @@ const UNCHECKED_IMAGE: u32 = 1 << 12;
 const RESTART_NEEDED: i32 = 3010;
 /// ERROR_CANCELLED: the Windows permission prompt was declined.
 const CANCELLED: i32 = 1223;
-const PAGE_NAMES: [&str; 3] = ["輸入方案", "外觀", "維護"];
+const PAGE_NAMES: [&str; 4] = ["輸入方案", "外觀", "維護", "錯誤日誌"];
 
 // Windows 11 Settings colors: a light gray window behind white page cards.
 const BACKGROUND: COLORREF = 0x00F3F3F3;
@@ -133,6 +147,7 @@ pub(crate) fn run(
         ));
     }
 
+    let (primary_logs, local_low_logs) = error_log::log_locations(&config.user);
     let mut host = Host {
         switcher: Switcher {
             settings: &settings,
@@ -150,7 +165,14 @@ pub(crate) fn run(
             error: None,
         },
         maintenance: None,
-        pages: [ptr::null_mut(); 3],
+        error_log: ErrorLogPage {
+            primary_dir: primary_logs,
+            local_low_dir: local_low_logs,
+            layout: None,
+            font: ptr::null_mut(),
+            text_len: 0,
+        },
+        pages: [ptr::null_mut(); 4],
         layout: None,
         background: unsafe { CreateSolidBrush(BACKGROUND) },
         fonts: Vec::new(),
@@ -229,9 +251,9 @@ fn card(hdc: WPARAM, control: LPARAM) -> isize {
         if DIVIDERS.contains(&id) {
             return GetSysColorBrush(COLOR_3DLIGHT) as isize;
         }
-        // The scrolling description repaints only the lines it scrolls in, so its text needs
+        // Scrolling read-only edits repaint only newly exposed lines, so their text needs
         // an opaque background.
-        if id == SCHEMA_DESCRIPTION {
+        if id == SCHEMA_DESCRIPTION || id == ERROR_LOG_TEXT {
             SetBkMode(hdc as HDC, OPAQUE as _);
             SetBkColor(hdc as HDC, 0x00FFFFFF);
         } else {
@@ -249,7 +271,8 @@ struct Host<'a> {
     switcher: Switcher<'a>,
     appearance: Appearance<'a>,
     maintenance: Option<Layout>,
-    pages: [HWND; 3],
+    error_log: ErrorLogPage,
+    pages: [HWND; 4],
     layout: Option<Layout>,
     background: HBRUSH,
     fonts: Vec<HFONT>,
@@ -304,7 +327,7 @@ impl Host<'_> {
         let title = self.font(hwnd, 20);
         unsafe { SendDlgItemMessageW(hwnd, TITLE, WM_SETFONT, title as WPARAM, 0) };
 
-        let pages: [(usize, DLGPROC, LPARAM); 3] = [
+        let pages: [(usize, DLGPROC, LPARAM); 4] = [
             (
                 SWITCHER,
                 Some(switcher_proc),
@@ -319,6 +342,11 @@ impl Host<'_> {
                 MAINTENANCE,
                 Some(maintenance_proc),
                 (&mut self.maintenance as *mut Option<Layout>) as LPARAM,
+            ),
+            (
+                ERROR_LOG,
+                Some(error_log_proc),
+                (&mut self.error_log as *mut ErrorLogPage) as LPARAM,
             ),
         ];
         for (index, (resource, procedure, state)) in pages.into_iter().enumerate() {
@@ -377,6 +405,9 @@ impl Host<'_> {
     fn show(&self, hwnd: HWND, selected: usize) {
         for (index, &page) in self.pages.iter().enumerate() {
             unsafe { ShowWindow(page, if index == selected { SW_SHOW } else { SW_HIDE }) };
+        }
+        if selected == 3 && !self.pages[3].is_null() {
+            unsafe { SendMessageW(self.pages[3], WM_REFRESH_ERROR_LOG, 0, 0) };
         }
         let title = wide(PAGE_NAMES[selected]);
         unsafe {
@@ -1234,5 +1265,171 @@ unsafe extern "system" fn appearance_proc(
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+struct ErrorLogPage {
+    primary_dir: PathBuf,
+    local_low_dir: Option<PathBuf>,
+    layout: Option<Layout>,
+    font: HFONT,
+    text_len: usize,
+}
+
+impl Drop for ErrorLogPage {
+    fn drop(&mut self) {
+        if !self.font.is_null() {
+            unsafe { DeleteObject(self.font as _) };
+        }
+    }
+}
+
+impl ErrorLogPage {
+    fn refresh(&mut self, hwnd: HWND) {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
+        }
+        let snapshot = error_log::load(&self.primary_dir, self.local_low_dir.as_deref());
+        let summary = wide(&snapshot.summary);
+        let body = wide(&snapshot.body);
+        self.text_len = body.len().saturating_sub(1);
+        let edit = unsafe { GetDlgItem(hwnd, ERROR_LOG_TEXT) };
+        unsafe {
+            SetDlgItemTextW(hwnd, ERROR_LOG_SUMMARY, summary.as_ptr());
+            SetDlgItemTextW(hwnd, ERROR_LOG_TEXT, body.as_ptr());
+            EnableWindow(GetDlgItem(hwnd, ERROR_LOG_COPY), i32::from(snapshot.has_entries));
+            EnableWindow(GetDlgItem(hwnd, ERROR_LOG_CLEAR), i32::from(snapshot.has_entries));
+            if snapshot.has_entries {
+                let end = self.text_len;
+                SendMessageW(edit, EM_SETSEL, end, end as LPARAM);
+                SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+            }
+        }
+    }
+
+    fn copy(&self, hwnd: HWND) {
+        let edit = unsafe { GetDlgItem(hwnd, ERROR_LOG_TEXT) };
+        let end = self.text_len;
+        unsafe {
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            SendMessageW(edit, WM_COPY, 0, 0);
+            SendMessageW(edit, EM_SETSEL, end, end as LPARAM);
+            SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+            SetDlgItemTextW(hwnd, ERROR_LOG_SUMMARY, w!("已複製錯誤記錄到剪貼簿。"));
+        }
+    }
+
+    fn clear(&mut self, hwnd: HWND) {
+        let asked = unsafe {
+            MessageBoxW(
+                hwnd,
+                w!("確定要清除所有錯誤記錄嗎？"),
+                w!("小狼毫 Rust"),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            )
+        };
+        if asked != IDYES {
+            return;
+        }
+        if let Err(error) = error_log::clear(&self.primary_dir, self.local_low_dir.as_deref()) {
+            let text = wide(&format!("無法清除錯誤記錄：{error}"));
+            unsafe {
+                MessageBoxW(hwnd, text.as_ptr(), w!("小狼毫 Rust"), MB_OK | MB_ICONWARNING)
+            };
+        }
+        self.refresh(hwnd);
+    }
+
+    fn open_folder(&self, hwnd: HWND) {
+        let result = std::fs::create_dir_all(&self.primary_dir)
+            .and_then(|()| crate::control::open(self.primary_dir.as_os_str()));
+        if let Err(error) = result {
+            let text = wide(&format!("無法開啟資料夾：{error}"));
+            unsafe {
+                MessageBoxW(hwnd, text.as_ptr(), w!("小狼毫 Rust"), MB_OK | MB_ICONWARNING)
+            };
+        }
+    }
+}
+
+unsafe extern "system" fn error_log_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> isize {
+    match message {
+        WM_INITDIALOG => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam) };
+            let state = unsafe { &mut *(lparam as *mut ErrorLogPage) };
+            let rules = [
+                Rule::new(ERROR_LOG_SUMMARY, [Start, End], [Start, Start]),
+                Rule::new(ERROR_LOG_TEXT, [Start, End], [Start, End]),
+                Rule::new(2401, [Start, End], [End, End]),
+                Rule::new(ERROR_LOG_REFRESH, [Start, Start], [End, End]),
+                Rule::new(ERROR_LOG_COPY, [Start, Start], [End, End]),
+                Rule::new(ERROR_LOG_CLEAR, [Start, Start], [End, End]),
+                Rule::new(ERROR_LOG_OPEN_FOLDER, [End, End], [End, End]),
+            ];
+            state.layout = Layout::capture(hwnd, &rules).ok();
+            let height = -(9 * unsafe { GetDpiForWindow(hwnd) } as i32 / 72);
+            state.font = unsafe {
+                CreateFontW(
+                    height,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL as _,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    5, // CLEARTYPE_QUALITY
+                    0,
+                    w!("Consolas"),
+                )
+            };
+            unsafe {
+                SendDlgItemMessageW(hwnd, ERROR_LOG_TEXT, WM_SETFONT, state.font as WPARAM, 0);
+                SendDlgItemMessageW(hwnd, ERROR_LOG_TEXT, EM_SETLIMITTEXT, 256 * 1024, 0);
+            }
+            state.refresh(hwnd);
+        }
+        WM_REFRESH_ERROR_LOG => {
+            if let Some(state) =
+                unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ErrorLogPage).as_mut() }
+            {
+                state.refresh(hwnd);
+            }
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return card(wparam, lparam),
+        WM_SIZE => {
+            let state =
+                unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ErrorLogPage).as_ref() };
+            let handled = state
+                .and_then(|state| state.layout.as_ref())
+                .is_some_and(|layout| unsafe { layout.handle(hwnd, message, lparam) });
+            thin_dividers(hwnd);
+            return isize::from(handled);
+        }
+        WM_COMMAND if (wparam >> 16) as u32 == BN_CLICKED => {
+            let state =
+                unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ErrorLogPage).as_mut() };
+            let Some(state) = state else {
+                return 0;
+            };
+            match (wparam & 0xffff) as i32 {
+                ERROR_LOG_REFRESH => state.refresh(hwnd),
+                ERROR_LOG_COPY => state.copy(hwnd),
+                ERROR_LOG_CLEAR => state.clear(hwnd),
+                ERROR_LOG_OPEN_FOLDER => state.open_folder(hwnd),
+                _ => return 0,
+            }
+        }
+        _ => return 0,
+    }
+    1
 }
 

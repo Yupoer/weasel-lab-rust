@@ -27,6 +27,10 @@ const REQUEST_BUDGET: Duration = Duration::from_millis(120);
 /// half-open session, so the next key paid for a new one and also reached the application as
 /// English.
 const WARM_BUDGET: Duration = Duration::from_secs(2);
+/// Background notifications (`Clear` / `Disarm`) are fire-and-forget and may sit behind a `Warm`
+/// job in the worker inbox. Using the 120 ms key budget caused them to expire before submission
+/// and drop a healthy pipe.
+const NOTIFY_BUDGET: Duration = Duration::from_secs(2);
 const PENDING: u8 = 0;
 const SUBMITTED: u8 = 1;
 const CANCELLED: u8 = 2;
@@ -117,7 +121,7 @@ impl Client {
         if let Some(queue) = &self.queue {
             let _ = queue.inbox.send(Work {
                 job: Job::Notify(request),
-                deadline: Instant::now() + REQUEST_BUDGET,
+                deadline: Instant::now() + NOTIFY_BUDGET,
             });
         }
     }
@@ -245,31 +249,46 @@ impl Worker {
             }
             match job {
                 Job::Warm => {
-                    self.prepare(deadline);
+                    self.prepare(deadline, "warm");
                 }
                 Job::Notify(request) => {
                     if let Some(pipe) = &mut self.pipe {
+                        let kind = match request {
+                            Request::Clear => "clear",
+                            Request::Disarm => "disarm",
+                            _ => "notify",
+                        };
+                        let is_clear = matches!(request, Request::Clear);
                         let result = encode(&request)
                             .and_then(|request| pipe.exchange(&request, deadline, || true));
                         match result {
                             Ok(Some(Reply::Input(_))) => {}
                             Ok(None) => {
-                                fault!("ipc-notify", "notify timed out, dropping pipe");
-                                self.pipe = None;
+                                if is_clear {
+                                    fault!(
+                                        "ipc-notify",
+                                        "clear notify expired before submit, dropping pipe"
+                                    );
+                                    self.pipe = None;
+                                } else {
+                                    trace!("{kind} notify expired before submit; keeping pipe");
+                                }
                             }
                             Ok(Some(Reply::Error(message))) => {
-                                fault!("ipc-notify", "notify rejected by server: {message}");
+                                fault!("ipc-notify", "{kind} notify rejected by server: {message}");
                                 self.pipe = None;
                             }
                             Ok(Some(Reply::Control(_))) => {
-                                fault!("ipc-notify", "unexpected control reply to notify, dropping pipe");
+                                fault!(
+                                    "ipc-notify",
+                                    "unexpected control reply to {kind} notify, dropping pipe"
+                                );
                                 self.pipe = None;
                             }
                             Err(error) => {
                                 fault!(
                                     "ipc-notify",
-                                    "notify pipe error, dropping pipe: {error} (os={:?})",
-                                    error.raw_os_error()
+                                    "{kind} notify pipe error, dropping pipe: {error}"
                                 );
                                 self.pipe = None;
                             }
@@ -292,26 +311,31 @@ impl Worker {
         }
     }
 
-    fn prepare(&mut self, deadline: Instant) -> Option<&mut Pipe> {
+    fn prepare(&mut self, deadline: Instant, via: &str) -> Option<&mut Pipe> {
         if self.pipe.is_none() {
+            let started = Instant::now();
             let mut pipe = Pipe::open(&self.name, deadline)
                 .inspect_err(|error| {
                     fault!(
                         "pipe-open",
-                        "failed to open server pipe: {error} (os={:?})",
-                        error.raw_os_error()
+                        "failed to open server pipe (via={via}, elapsed={}ms): {error}",
+                        started.elapsed().as_millis()
                     );
                 })
                 .ok()?;
             let opened = pipe.exchange(&self.open_request, deadline, || true);
             if !matches!(opened, Ok(Some(Reply::Input(_)))) {
                 let reason = match opened {
-                    Err(error) => format!("{error} (os={:?})", error.raw_os_error()),
+                    Err(error) => format!("{error}"),
                     Ok(None) => "deadline expired before open submit".into(),
                     Ok(Some(Reply::Error(message))) => format!("server error: {message}"),
                     Ok(Some(_)) => "unexpected reply".into(),
                 };
-                fault!("session-open", "failed to open Rime session: {reason}");
+                fault!(
+                    "session-open",
+                    "failed to open Rime session (via={via}, elapsed={}ms): {reason}",
+                    started.elapsed().as_millis()
+                );
                 return None;
             }
             trace!("session opened");
@@ -328,7 +352,7 @@ impl Worker {
             fault!("ipc-encode", "failed to encode request: {error}");
             RequestError::Unsent
         })?;
-        let pipe = self.prepare(deadline).ok_or(RequestError::Unsent)?;
+        let pipe = self.prepare(deadline, "call").ok_or(RequestError::Unsent)?;
         match pipe.exchange(&request, deadline, || {
             phase
                 .compare_exchange(PENDING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire)
@@ -342,11 +366,7 @@ impl Worker {
                 Err(RequestError::Rejected(message))
             }
             Err(error) => {
-                fault!(
-                    "ipc-io",
-                    "pipe exchange failed: {error} (os={:?})",
-                    error.raw_os_error()
-                );
+                fault!("ipc-io", "pipe exchange failed: {error}");
                 self.pipe = None;
                 Err(RequestError::Indeterminate)
             }

@@ -1,6 +1,6 @@
 use weasel_native_protocol::Request;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, ToUnicodeEx};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardState, ToUnicodeEx};
 
 const SHIFT: i32 = 1;
 const CONTROL: i32 = 1 << 2;
@@ -39,9 +39,17 @@ impl KeyMessage {
         self.release
     }
 
-    /// True on a key-down for a basic Latin letter (A-Z), used for privacy-safe fault logging.
+    /// True on a key-down for a plain Latin letter (A-Z) without Ctrl/Alt/Win modifiers,
+    /// used for privacy-safe fault logging so shortcuts like Ctrl+C are not treated as text.
     pub(crate) fn is_letter_down(self) -> bool {
-        !self.release && (0x41..=0x5a).contains(&self.vkey)
+        let down = |vk: i32| unsafe { GetKeyState(vk) } < 0;
+        is_plain_letter_vkey(
+            self.vkey,
+            self.release,
+            down(0x11),
+            down(0x12),
+            down(0x5b) || down(0x5c),
+        )
     }
 
     /// Coarse key category for diagnostics without recording typed text.
@@ -172,5 +180,25 @@ impl KeyMessage {
             keysym: keysym as i32,
             modifiers,
         })
+    }
+}
+
+fn is_plain_letter_vkey(vkey: u32, release: bool, ctrl: bool, alt: bool, win: bool) -> bool {
+    !release && !ctrl && !alt && !win && (0x41..=0x5a).contains(&vkey)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain_letter_vkey;
+
+    #[test]
+    fn plain_letter_excludes_releases_and_shortcut_modifiers() {
+        assert!(is_plain_letter_vkey(0x41, false, false, false, false));
+        assert!(is_plain_letter_vkey(0x5a, false, false, false, false));
+        assert!(!is_plain_letter_vkey(0x41, true, false, false, false));
+        assert!(!is_plain_letter_vkey(0x43, false, true, false, false)); // Ctrl+C
+        assert!(!is_plain_letter_vkey(0x44, false, false, true, false)); // Alt+D
+        assert!(!is_plain_letter_vkey(0x45, false, false, false, true)); // Win+E
+        assert!(!is_plain_letter_vkey(0x20, false, false, false, false));
     }
 }
