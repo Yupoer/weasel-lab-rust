@@ -39,7 +39,14 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     # A new computer may lack the Visual C++ Redistributable, so link the C runtime into every binary.
-    rustflags = ["-C", "target-feature=+crt-static"]
+    # Panic messages embed source paths, so map the user's folders to neutral names.
+    cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    rustflags = [
+        "-C",
+        "target-feature=+crt-static",
+        f"--remap-path-prefix={cargo_home}=cargo",
+        f"--remap-path-prefix={ROOT}=weasel-lab",
+    ]
 
     prior_target = os.environ.get("CARGO_TARGET_DIR")
     prior_flags = os.environ.get("CARGO_ENCODED_RUSTFLAGS")

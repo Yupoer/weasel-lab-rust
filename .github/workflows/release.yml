@@ -15,9 +15,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       # librime 1.17.0 (Lua plugin, Caps Lock patches) and the stock Rime schemas are not built here.
-      # They come from the first Weasel Lab release, pinned by hash.
-      BASE_TAG: v0.17.4-lab1
-      BASE_SHA256: ff8c64e5e92f39186afbd0cd22887a909e854f486be3913ddad116e3db90ba97
+      # They come from a separate base release, pinned by hash. Its rime.dll is the first Weasel Lab one
+      # with the build machine's folder names overwritten; the code is unchanged.
+      BASE_TAG: librime-1.17.0-lab2
+      BASE_SHA256: e07c6bcea700839f23dd854783262d27f9ed91dfd18e9d1f5ff892dca0439e6e
       # The Taiwan language model (rust/rime-engine/examples/accuracy/lm), published once as its own release.
       # It is not bundled: Setup.exe downloads it and checks this hash.
       MODEL_TAG: model-weasel-tw-1
