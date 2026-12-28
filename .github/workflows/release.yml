@@ -2,9 +2,13 @@ name: release
 
 # Pushing a tag such as v0.1.1 builds the Rust input method and publishes a single Setup.exe
 # on the GitHub release of that tag. Nothing has to be installed on the machine that uses it.
+# Installed computers update themselves from the update.json of the latest release, so releases that are
+# not the app (librime base, language model) must be created with --latest=false.
+# Pull requests build the same files and install and update them on the runner, without publishing.
 on:
   push:
     tags: ['v*']
+  pull_request:
 
 permissions:
   contents: write
@@ -14,6 +18,7 @@ jobs:
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.1' }}
       # librime 1.17.0 (Lua plugin, Caps Lock patches) and the stock Rime schemas are not built here.
       # They come from a separate base release, pinned by hash. Its rime.dll is the first Weasel Lab one
       # with the build machine's folder names overwritten; the code is unchanged.
@@ -87,6 +92,10 @@ jobs:
                   os.environ["RIME_DLL"],
                   "--output",
                   str(package_dir),
+                  "--version",
+                  os.environ["VERSION"],
+                  "--feed",
+                  f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/latest/download/update.json",
               ],
               check=True,
           )
@@ -96,7 +105,9 @@ jobs:
                   sys.executable,
                   "installer/new_rust_release.py",
                   "--version",
-                  os.environ["GITHUB_REF_NAME"],
+                  os.environ["VERSION"],
+                  "--download-url",
+                  f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{os.environ['VERSION']}",
                   "--package",
                   str(package_dir),
                   "--shared",
@@ -113,7 +124,16 @@ jobs:
               check=True,
           )
 
+      - name: Install, auto-update and remove on this machine
+        shell: python
+        run: |
+          import os, pathlib, subprocess, sys
+
+          layout = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release" / f"weasel-rust-lab-{os.environ['VERSION']}-win64"
+          sys.exit(subprocess.run([sys.executable, "test/update_e2e.py", "--layout", str(layout)]).returncode)
+
       - name: Publish
+        if: github.ref_type == 'tag'
         shell: python
         run: |
           import os, pathlib, subprocess
@@ -121,6 +141,9 @@ jobs:
           release_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release"
           assets = [str(p) for p in sorted(release_dir.glob("*-setup.exe*"))]
           assert assets, "No setup artifacts produced"
+          updates = [str(p) for p in sorted(release_dir.glob("*-update.zip"))] + [str(release_dir / "update.json")]
+          assert all(pathlib.Path(p).is_file() for p in updates), "No update artifacts produced"
+          assets += updates
           tag = os.environ["GITHUB_REF_NAME"]
           subprocess.run(
               [

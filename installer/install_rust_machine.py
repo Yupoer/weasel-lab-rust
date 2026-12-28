@@ -10,6 +10,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import release_update  # noqa: E402
 import win_utils  # noqa: E402
 
 PACKAGE_FILES = [
@@ -19,6 +20,9 @@ PACKAGE_FILES = [
     "weasel-native-server.exe",
     "weasel-native-register.exe",
     "rime.dll",
+    "version.json",
+    "release_update.py",
+    "update_rust_machine.py",
     "win_utils.py",
     "start_rust_server.py",
     "enable_rust_user.py",
@@ -81,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"Rust registration returned exit {proc.returncode}.")
         with log_path.open("a", encoding="utf-8") as log:
             log.write("Machine registration completed without choosing a default.\n")
+        if (dest / "python" / "python.exe").is_file():
+            release_update.register_tasks(dest)
     except Exception as error:
         with log_path.open("a", encoding="utf-8") as log:
             log.write(f"ERROR: {error}\n")

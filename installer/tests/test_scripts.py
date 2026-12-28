@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -17,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 import enable_rust_user  # noqa: E402
 import extract_changelog  # noqa: E402
 import install_weasel_rust  # noqa: E402
+import release_update  # noqa: E402
 import stage_rust_user_data  # noqa: E402
 import update_rust_machine  # noqa: E402
 import win_utils  # noqa: E402
@@ -48,6 +50,31 @@ class WinUtilsTests(unittest.TestCase):
         self.assertEqual(root.findtext(".//t:RunLevel", namespaces=ns), "HighestAvailable")
         self.assertEqual(root.findtext(".//t:Delay", namespaces=ns), "PT1M")
         self.assertIn("auto_update.py", root.findtext(".//t:Arguments", namespaces=ns) or "")
+
+    def test_task_xml_for_the_system_and_group_update_tasks(self) -> None:
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        system = ET.fromstring(
+            win_utils.build_task_xml(
+                execute="python.exe",
+                arguments="apply",
+                user_id="S-1-5-18",
+                logon_type=None,
+                security_descriptor=release_update.APPLY_TASK_SDDL,
+                description="apply",
+            )
+        )
+        self.assertEqual(system.findtext(".//t:UserId", namespaces=ns), "S-1-5-18")
+        self.assertIsNone(system.find(".//t:LogonType", ns))
+        self.assertEqual(
+            system.findtext(".//t:SecurityDescriptor", namespaces=ns), release_update.APPLY_TASK_SDDL
+        )
+        group = ET.fromstring(
+            win_utils.build_task_xml(
+                execute="conhost.exe", arguments="--restart", group_id="S-1-5-32-545", description="restart"
+            )
+        )
+        self.assertEqual(group.findtext(".//t:GroupId", namespaces=ns), "S-1-5-32-545")
+        self.assertIsNone(group.find(".//t:UserId", ns))
 
 
 class FreshComputerTests(unittest.TestCase):
@@ -105,8 +132,92 @@ class UpdateMachineTests(unittest.TestCase):
             self.assertTrue((backup / "weasel-native-server.exe").read_bytes().startswith(b"v1-"))
 
 
+class ReleaseUpdateTests(unittest.TestCase):
+    """A published release, served from a folder, applied to an installed copy."""
+
+    def _release(self, base: Path, installed: str, latest: str, sha256: str | None = None) -> Path:
+        program, package, feed = base / "program", base / "package", base / "feed"
+        for root, version in ((program, installed), (package, latest)):
+            (root / "x64").mkdir(parents=True)
+            (root / "x86").mkdir(parents=True)
+            for rel in update_rust_machine.ALL_FILES:
+                (root / rel).write_text(f"{version} {rel}" if rel in update_rust_machine.UPDATABLE else rel, encoding="utf-8")
+            win_utils.write_json_atomic(
+                root / "version.json", {"version": version, "feed": (feed / "update.json").as_uri()}
+            )
+        win_utils.write_json_atomic(
+            package / "install-manifest.json",
+            [{"Path": rel, "Hash": win_utils.sha256_file(package / rel)} for rel in update_rust_machine.ALL_FILES],
+        )
+        feed.mkdir()
+        archive = feed / "update.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            for path in package.rglob("*"):
+                zf.write(path, path.relative_to(package).as_posix())
+        win_utils.write_json_atomic(
+            feed / "update.json",
+            {"version": latest, "url": archive.as_uri(), "sha256": sha256 or win_utils.sha256_file(archive)},
+        )
+        return program
+
+    def _apply(self, program: Path) -> tuple[int, dict]:
+        def install(package: Path, previous_manifest: Path) -> None:
+            update_rust_machine.update_installation(
+                package, program, win_utils.load_json(previous_manifest), run_register=False
+            )
+
+        with (
+            mock.patch.object(release_update, "install", side_effect=install),
+            mock.patch.object(release_update, "restart_server", return_value=True),
+        ):
+            code = release_update.apply(program)
+        return code, win_utils.load_json(program / "update-state.json")
+
+    def test_apply_installs_a_newer_release_and_names_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            program = self._release(Path(tmp), "v0.1.9", "v0.1.10")
+            code, state = self._apply(program)
+            self.assertEqual(code, 0, state["message"])
+            self.assertEqual((state["phase"], state["message"]), ("updated", "已安裝版本 v0.1.10"))
+            self.assertEqual(win_utils.load_json(program / "version.json")["version"], "v0.1.10")
+            self.assertIn("v0.1.10", (program / "weasel-native-server.exe").read_text(encoding="utf-8"))
+            self.assertFalse((program / "updates").exists())
+
+    def test_apply_keeps_the_installed_version_when_the_download_does_not_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            program = self._release(Path(tmp), "v0.1.9", "v0.1.10", sha256="0" * 64)
+            code, state = self._apply(program)
+            self.assertEqual((code, state["phase"]), (1, "failed"))
+            self.assertIn("v0.1.9", (program / "weasel-native-server.exe").read_text(encoding="utf-8"))
+            self.assertFalse((program / "updates").exists())
+
+    def test_apply_never_installs_an_older_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            program = self._release(Path(tmp), "v0.1.10", "v0.1.9")
+            code, state = self._apply(program)
+            self.assertEqual((code, state["phase"]), (0, "up_to_date"))
+            self.assertIn("v0.1.10", (program / "weasel-native-server.exe").read_text(encoding="utf-8"))
+
+    def test_check_reports_a_newer_release_and_an_unreachable_feed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            program = self._release(Path(tmp), "v0.1.9", "v0.1.10")
+            state_path = Path(tmp) / "user" / "update-state.json"
+            self.assertEqual(release_update.check(program, state_path), "available")
+            self.assertEqual(win_utils.load_json(state_path)["remote_short"], "v0.1.10")
+            (Path(tmp) / "feed" / "update.json").unlink()
+            self.assertEqual(release_update.check(program, state_path), "failed")
+
+    def test_extract_refuses_a_path_outside_the_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "bad.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("../outside.txt", "x")
+            with self.assertRaises(RuntimeError):
+                release_update.extract_package(archive, Path(tmp) / "dest")
+
+
 class InstallHelperTests(unittest.TestCase):
-    def test_should_install_bundled_python_when_missing_system_python(self) -> None:
+    def test_bundled_python_is_installed_even_when_the_computer_has_python(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             dest = base / "Program"
@@ -114,10 +225,9 @@ class InstallHelperTests(unittest.TestCase):
             bundled.mkdir()
             (bundled / "python.exe").write_bytes(b"")
 
-            with mock.patch.object(win_utils, "find_system_python", return_value=None):
-                self.assertTrue(install_weasel_rust.should_install_bundled_python(dest, bundled))
             with mock.patch.object(win_utils, "find_system_python", return_value=Path(r"C:\Python313\python.exe")):
-                self.assertFalse(install_weasel_rust.should_install_bundled_python(dest, bundled))
+                self.assertTrue(install_weasel_rust.should_install_bundled_python(dest, bundled))
+            self.assertFalse(install_weasel_rust.should_install_bundled_python(dest, None))
 
     def test_user_step_records_a_python_that_outlives_setup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

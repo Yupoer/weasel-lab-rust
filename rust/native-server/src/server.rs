@@ -280,6 +280,9 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
     let name = pipe_name()?;
     let _instance = reserve_instance(&name)?;
     raise_priority();
+    if weasel_native_protocol::update::installed_release().is_some() {
+        crate::schedule::start()?;
+    }
     if matches!(config.mode, DataMode::Deploy) {
         stabilize_shared_config_times(&config.shared)?;
     }

@@ -18,6 +18,7 @@ INSTALLER_SCRIPTS = [
     "install_weasel_rust.py",
     "install_rust_machine.py",
     "update_rust_machine.py",
+    "release_update.py",
     "stage_rust_user_data.py",
     "enable_rust_user.py",
 ]
@@ -55,6 +56,7 @@ def find_iscc() -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build the self-contained Weasel Rust Setup.exe.")
+    parser.add_argument("--download-url", dest="download_url", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--package", required=True)
     parser.add_argument("--shared", required=True)
@@ -103,6 +105,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ISCC failed (exit {proc.returncode})")
+
+    # What installed computers download to update themselves.
+    archive = out_dir / f"weasel-rust-lab-{args.version}-update.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted((root / "package").rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(root / "package").as_posix())
+    win_utils.write_json_atomic(
+        out_dir / "update.json",
+        {
+            "version": args.version,
+            "url": f"{args.download_url}/{archive.name}",
+            "sha256": win_utils.sha256_file(archive).lower(),
+        },
+    )
 
     exe = out_dir / f"weasel-rust-lab-{args.version}-setup.exe"
     sha_line = f"{win_utils.sha256_file(exe).lower()}  {exe.name}\n"

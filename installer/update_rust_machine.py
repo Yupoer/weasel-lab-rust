@@ -12,6 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import enable_rust_user  # noqa: E402
+import release_update  # noqa: E402
 import win_utils  # noqa: E402
 
 UPDATABLE = [
@@ -20,6 +21,9 @@ UPDATABLE = [
     "weasel-native-server.exe",
     "weasel-native-register.exe",
     "rime.dll",
+    "version.json",
+    "release_update.py",
+    "update_rust_machine.py",
     "win_utils.py",
     "start_rust_server.py",
     "enable_rust_user.py",
@@ -114,7 +118,9 @@ def update_installation(
                 print(output, end="")
                 log_path.write_text(output, encoding="utf-8")
                 if proc.returncode != 0:
-                    raise RuntimeError(f"Rust tray registration returned exit {proc.returncode}.")
+                    # The log is in a folder that is removed afterwards, so the reason travels with the error.
+                    reason = " ".join(output.split())
+                    raise RuntimeError(f"Rust tray registration returned exit {proc.returncode}: {reason}")
             done_line = f"Installed verified update. Previous binaries: {backup}"
             print(done_line)
             with log_path.open("a", encoding="utf-8") as log:
@@ -154,6 +160,8 @@ def main(argv: list[str] | None = None) -> int:
     py_runtime = Path(args.python_runtime).resolve() if args.python_runtime else None
     program = win_utils.program_dir()
     update_installation(package, program, previous_manifest, python_runtime=py_runtime)
+    if (program / "python" / "python.exe").is_file():
+        release_update.register_tasks(program)
     run_value = enable_rust_user.read_run_value()
     if run_value and "start-rust-server.ps1" in run_value.lower():
         enable_rust_user.set_run_value(enable_rust_user.expected_run_value(program))

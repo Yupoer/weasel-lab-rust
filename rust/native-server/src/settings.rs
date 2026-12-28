@@ -3,6 +3,7 @@ mod preview;
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io, ptr};
 
 use weasel_native_protocol::PanelColors;
@@ -29,7 +30,7 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, CreateDialogParamW, DLGPROC, DialogBoxParamW, EndDialog, GWLP_USERDATA,
+    BN_CLICKED, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CreateDialogParamW, DLGPROC, DialogBoxParamW, EndDialog, GWLP_USERDATA,
     GetClientRect, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW, GetWindowRect, HWND_TOP,
     IDCANCEL, IDOK, IDYES, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, MB_DEFBUTTON2,
     MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO,
@@ -68,6 +69,7 @@ const AUTO_UPDATE: i32 = 2106;
 const UPDATE_BUTTON: i32 = 2107;
 const UPDATE_TEXT: i32 = 2301;
 const UPDATE_PROGRESS: i32 = 2318;
+const UPDATE_HOUR: i32 = 2319;
 const RESTART_SERVICE: i32 = 2110;
 const UNINSTALL: i32 = 2109;
 const ERROR_LOG_SUMMARY: i32 = 2501;
@@ -713,16 +715,47 @@ unsafe extern "system" fn maintenance_proc(
                 BST_UNCHECKED
             };
             unsafe { CheckDlgButton(hwnd, AUTO_UPDATE, checked) };
-            let version = wide(&format!(
-                "版本 {}（{}）",
-                env!("CARGO_PKG_VERSION"),
-                env!("WEASEL_BUILD_COMMIT")
-            ));
-            unsafe { SetDlgItemTextW(hwnd, 2315, version.as_ptr()) };
+            let release = weasel_native_protocol::update::installed_release();
+            // A release install names its tag in show_update_status instead.
+            if release.is_none() {
+                let version = wide(&format!(
+                    "版本 {}（{}）",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("WEASEL_BUILD_COMMIT")
+                ));
+                unsafe { SetDlgItemTextW(hwnd, 2315, version.as_ptr()) };
+            }
+            if release.is_some() {
+                show_update_hour(hwnd);
+                // So a release published since the last daily check is offered now.
+                let _ = std::env::current_exe().and_then(|program| {
+                    std::process::Command::new(program)
+                        .arg("--check-update")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                });
+            } else {
+                unsafe { ShowWindow(GetDlgItem(hwnd, UPDATE_HOUR), SW_HIDE) };
+            }
             unsafe { SetTimer(hwnd, 1, 400, None) };
             show_update_status(hwnd);
         }
-        WM_TIMER => show_update_status(hwnd),
+        WM_TIMER => {
+            show_update_status(hwnd);
+            offer_update(hwnd);
+        }
+        WM_COMMAND
+            if (wparam >> 16) as u32 == CBN_SELCHANGE
+                && (wparam & 0xffff) as i32 == UPDATE_HOUR =>
+        {
+            let picked =
+                unsafe { SendMessageW(GetDlgItem(hwnd, UPDATE_HOUR), CB_GETCURSEL, 0, 0) };
+            if let Ok(hour) = u16::try_from(picked)
+                && let Err(error) = crate::schedule::set_hour(hour)
+            {
+                crate::control::show_error(&error);
+            }
+        }
         WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return card(wparam, lparam),
         WM_SIZE => {
             let layout = unsafe {
@@ -743,7 +776,7 @@ unsafe extern "system" fn maintenance_proc(
                 let state = weasel_native_protocol::update::UpdateState::read_installed();
                 let view = weasel_native_protocol::update::UpdateState::settings_view(
                     state.as_ref(),
-                    env!("WEASEL_BUILD_COMMIT"),
+                    &installed_version(),
                 );
                 if !view.button_enabled {
                     return 1;
@@ -870,6 +903,64 @@ fn run_uninstall() -> io::Result<i32> {
         .ok_or_else(|| io::Error::other("the removal was stopped"))
 }
 
+/// The release tag of this installation, or the commit of a build made from source.
+fn installed_version() -> String {
+    weasel_native_protocol::update::installed_release()
+        .unwrap_or_else(|| env!("WEASEL_BUILD_COMMIT").to_owned())
+}
+
+/// Every day at 00:00 to 23:00, with the saved hour selected.
+fn show_update_hour(hwnd: HWND) {
+    let checkbox = wide("每天自動安裝更新");
+    unsafe { SetDlgItemTextW(hwnd, AUTO_UPDATE, checkbox.as_ptr()) };
+    let list = unsafe { GetDlgItem(hwnd, UPDATE_HOUR) };
+    for hour in 0..24 {
+        let label = wide(&format!("{hour:02}:00"));
+        unsafe { SendMessageW(list, CB_ADDSTRING, 0, label.as_ptr() as LPARAM) };
+    }
+    unsafe { SendMessageW(list, CB_SETCURSEL, crate::schedule::hour() as WPARAM, 0) };
+}
+
+/// Asks once per window whether to install a newer release.
+fn offer_update(page: HWND) {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    let Some(installed) = weasel_native_protocol::update::installed_release() else {
+        return;
+    };
+    let Some(state) = weasel_native_protocol::update::UpdateState::read_installed() else {
+        return;
+    };
+    if !state.has_available_update()
+        || state.remote_short == installed
+        || ASKED.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let question = wide(&format!(
+        "有新版本 {}（目前 {installed}）。要現在安裝嗎？\n\n\
+         安裝在背景進行，不需要系統管理員權限，完成後輸入法服務會自動重啟。",
+        state.remote_short
+    ));
+    let answer = unsafe {
+        MessageBoxW(
+            GetParent(page),
+            question.as_ptr(),
+            w!("小狼毫 Rust 更新"),
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    };
+    if answer == IDYES
+        && let Err(error) = std::env::current_exe().and_then(|program| {
+            std::process::Command::new(program)
+                .arg("--apply-update")
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+        })
+    {
+        crate::control::show_error(&error);
+    }
+}
+
 /// Mirrors installer\auto_update.py's structured progress next to the update button.
 /// Shows version + behind count + percentage while active, and hides the progress bar once done.
 fn show_update_status(hwnd: HWND) {
@@ -880,11 +971,16 @@ fn show_update_status(hwnd: HWND) {
     use weasel_native_protocol::update::UpdateState;
 
     let state = UpdateState::read_installed();
-    let view = UpdateState::settings_view(state.as_ref(), env!("WEASEL_BUILD_COMMIT"));
+    let view = UpdateState::settings_view(state.as_ref(), &installed_version());
     let message = wide(&view.status_text);
     let button_label = wide(view.button_text);
     let bar = unsafe { GetDlgItem(hwnd, UPDATE_PROGRESS) };
     let button = unsafe { GetDlgItem(hwnd, UPDATE_BUTTON) };
+    // Read every time: this window stays open while an update restarts only the server.
+    if let Some(release) = weasel_native_protocol::update::installed_release() {
+        let version = wide(&format!("版本 {release}"));
+        unsafe { SetDlgItemTextW(hwnd, 2315, version.as_ptr()) };
+    }
     unsafe {
         SetDlgItemTextW(hwnd, UPDATE_TEXT, message.as_ptr());
         SetDlgItemTextW(hwnd, UPDATE_BUTTON, button_label.as_ptr());

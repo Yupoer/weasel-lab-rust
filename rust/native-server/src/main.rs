@@ -13,6 +13,8 @@ mod layout;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
+mod schedule;
+#[cfg(windows)]
 mod server;
 #[cfg(windows)]
 mod settings;
@@ -86,6 +88,11 @@ impl MenuAction {
                 use weasel_native_protocol::update::UpdateState;
 
                 let apply = matches!(self, Self::ApplyUpdate);
+                if weasel_native_protocol::update::installed_release().is_some() {
+                    // The script records progress and failures where the settings page reads them.
+                    control::release_update(if apply { "request" } else { "check" })?.wait()?;
+                    return Ok(());
+                }
                 let marker_name = if apply {
                     "apply-update-requested"
                 } else {
