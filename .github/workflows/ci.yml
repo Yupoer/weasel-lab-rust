@@ -26,14 +26,20 @@ jobs:
           rustup target add i686-pc-windows-msvc
           rustup component add clippy
 
-      - name: Verify Python scripts and zero PowerShell scripts
+      - name: Verify Python scripts and no new PowerShell scripts
         shell: python
         run: |
           import pathlib, py_compile, subprocess, sys
 
+          legacy_shims = {
+              "coexistence/Build-NativeRust.ps1",
+              "coexistence/New-RustPackage.ps1",
+              "installer/auto-update.ps1",
+              "installer/update-rust-machine.ps1",
+          }
           ps1_files = [
               p for p in pathlib.Path(".").rglob("*.ps1")
-              if ".git" not in p.parts and "target" not in p.parts
+              if ".git" not in p.parts and "target" not in p.parts and p.as_posix() not in legacy_shims
           ]
           if ps1_files:
               print("Unexpected .ps1 scripts found:", [str(p) for p in ps1_files])
@@ -45,7 +51,7 @@ jobs:
           )
           for py_file in py_files:
               py_compile.compile(str(py_file), doraise=True)
-          print(f"Compiled {len(py_files)} Python scripts with zero .ps1 files.")
+          print(f"Compiled {len(py_files)} Python scripts with no .ps1 files beyond the legacy shims.")
 
           res = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "installer/tests", "-v"])
           sys.exit(res.returncode)

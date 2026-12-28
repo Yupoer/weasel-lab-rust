@@ -1,3 +1,8 @@
+## 未發布
+
+* 修復 6b2e1e0 改用 Python 後，既有安裝的自動更新中斷：舊排程與舊 driver 仍呼叫 `installer\auto-update.ps1`、`coexistence\Build-NativeRust.ps1`、`coexistence\New-RustPackage.ps1`、`installer\update-rust-machine.ps1`，這四個檔案是轉呼叫 Python 的相容入口，仍有舊安裝時不可刪除或改名；CI 只放行這四個 `.ps1`。
+* 更新時把指向 `start-rust-server.ps1` 的登入啟動項改為 `start_rust_server.py`。
+
 <a name="0.17.4"></a>
 ## [0.17.4](https://github.com/rime/weasel/compare/0.17.3...0.17.4)(2025-06-04)
 

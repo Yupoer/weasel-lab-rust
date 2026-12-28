@@ -11,6 +11,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import enable_rust_user  # noqa: E402
 import win_utils  # noqa: E402
 
 UPDATABLE = [
@@ -150,7 +151,11 @@ def main(argv: list[str] | None = None) -> int:
     package = Path(args.package_root).resolve()
     previous_manifest = win_utils.load_json(Path(args.previous_manifest))
     py_runtime = Path(args.python_runtime).resolve() if args.python_runtime else None
-    update_installation(package, win_utils.program_dir(), previous_manifest, python_runtime=py_runtime)
+    program = win_utils.program_dir()
+    update_installation(package, program, previous_manifest, python_runtime=py_runtime)
+    run_value = enable_rust_user.read_run_value()
+    if run_value and "start-rust-server.ps1" in run_value.lower():
+        enable_rust_user.set_run_value(enable_rust_user.expected_run_value(program))
     return 0
 
 
