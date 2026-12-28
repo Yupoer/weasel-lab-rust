@@ -6,11 +6,13 @@ pub mod trace;
 #[cfg(test)]
 mod tests;
 
-use pipe::Pipe;
+use pipe::{ExchangeError, Pipe};
 use std::ffi::c_void;
 use std::io;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use weasel_native_protocol::{Frame, Reply, Request, encode, pipe_name};
@@ -18,23 +20,29 @@ use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     FreeLibraryAndExitThread, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    CreateThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    CREATE_NO_WINDOW, CreateThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
-const REQUEST_BUDGET: Duration = Duration::from_millis(120);
+/// Long enough to absorb a brief dictionary page-in or staged build swap (~150-250 ms) without
+/// resetting the pipe, while still well below Windows' hung-UI threshold.
+const REQUEST_BUDGET: Duration = Duration::from_millis(350);
 /// No key waits on the session a focus change opens. Abandoning it at the key budget dropped the
 /// half-open session, so the next key paid for a new one and also reached the application as
 /// English.
 const WARM_BUDGET: Duration = Duration::from_secs(2);
 /// Background notifications (`Clear` / `Disarm`) are fire-and-forget and may sit behind a `Warm`
-/// job in the worker inbox. Using the 120 ms key budget caused them to expire before submission
+/// job in the worker inbox. Using the key budget caused them to expire before submission
 /// and drop a healthy pipe.
 const NOTIFY_BUDGET: Duration = Duration::from_secs(2);
+const SERVER_LAUNCH_COOLDOWN_MS: u64 = 10_000;
+const BOOT_WARM_GRACE_MS: u64 = 120_000;
 const PENDING: u8 = 0;
 const SUBMITTED: u8 = 1;
 const CANCELLED: u8 = 2;
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
+static LAST_SERVER_LAUNCH_TICK: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub enum RequestError {
@@ -259,9 +267,15 @@ impl Worker {
                             _ => "notify",
                         };
                         let is_clear = matches!(request, Request::Clear);
-                        let result = encode(&request)
-                            .and_then(|request| pipe.exchange(&request, deadline, || true));
-                        match result {
+                        let encoded = match encode(&request) {
+                            Ok(encoded) => encoded,
+                            Err(error) => {
+                                fault!("ipc-notify", "{kind} notify encode error: {error}");
+                                self.pipe = None;
+                                continue;
+                            }
+                        };
+                        match pipe.exchange(&encoded, deadline, || true) {
                             Ok(Some(Reply::Input(_))) => {}
                             Ok(None) => {
                                 if is_clear {
@@ -285,7 +299,16 @@ impl Worker {
                                 );
                                 self.pipe = None;
                             }
-                            Err(error) => {
+                            Err(ExchangeError::DisconnectedBeforeSend(error)) => {
+                                // Server restarted or exited; the old session is already gone.
+                                trace!("{kind} notify saw server disconnect: {error}");
+                                self.pipe = None;
+                            }
+                            Err(ExchangeError::Io(error)) if pipe::is_disconnected(&error) => {
+                                trace!("{kind} notify pipe disconnected: {error}");
+                                self.pipe = None;
+                            }
+                            Err(ExchangeError::Io(error)) => {
                                 fault!(
                                     "ipc-notify",
                                     "{kind} notify pipe error, dropping pipe: {error}"
@@ -311,22 +334,57 @@ impl Worker {
         }
     }
 
-    fn prepare(&mut self, deadline: Instant, via: &str) -> Option<&mut Pipe> {
-        if self.pipe.is_none() {
-            let started = Instant::now();
-            let mut pipe = Pipe::open(&self.name, deadline)
-                .inspect_err(|error| {
+    fn open_pipe(&self, deadline: Instant, via: &str) -> Option<Pipe> {
+        let started = Instant::now();
+        let mut launched = false;
+        loop {
+            match Pipe::open(&self.name, deadline) {
+                Ok(pipe) => return Some(pipe),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if !launched {
+                        launched = maybe_start_installed_server();
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if launched && !remaining.is_zero() {
+                        std::thread::sleep(remaining.min(Duration::from_millis(40)));
+                        continue;
+                    }
+                    let boot_warm = via == "warm" && unsafe { GetTickCount64() } < BOOT_WARM_GRACE_MS;
+                    if boot_warm {
+                        trace!(
+                            "server pipe not ready yet during boot warm (elapsed={}ms): {error}",
+                            started.elapsed().as_millis()
+                        );
+                    } else {
+                        fault!(
+                            "pipe-open",
+                            "failed to open server pipe (via={via}, elapsed={}ms): {error}",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    return None;
+                }
+                Err(error) => {
                     fault!(
                         "pipe-open",
                         "failed to open server pipe (via={via}, elapsed={}ms): {error}",
                         started.elapsed().as_millis()
                     );
-                })
-                .ok()?;
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn prepare(&mut self, deadline: Instant, via: &str) -> Option<&mut Pipe> {
+        if self.pipe.is_none() {
+            let started = Instant::now();
+            let mut pipe = self.open_pipe(deadline, via)?;
             let opened = pipe.exchange(&self.open_request, deadline, || true);
             if !matches!(opened, Ok(Some(Reply::Input(_)))) {
                 let reason = match opened {
-                    Err(error) => format!("{error}"),
+                    Err(ExchangeError::DisconnectedBeforeSend(error))
+                    | Err(ExchangeError::Io(error)) => format!("{error}"),
                     Ok(None) => "deadline expired before open submit".into(),
                     Ok(Some(Reply::Error(message))) => format!("server error: {message}"),
                     Ok(Some(_)) => "unexpected reply".into(),
@@ -352,29 +410,94 @@ impl Worker {
             fault!("ipc-encode", "failed to encode request: {error}");
             RequestError::Unsent
         })?;
-        let pipe = self.prepare(deadline, "call").ok_or(RequestError::Unsent)?;
-        match pipe.exchange(&request, deadline, || {
-            phase
-                .compare_exchange(PENDING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        }) {
-            Ok(Some(Reply::Input(result))) => Ok(result),
-            Ok(None) => Err(RequestError::Unsent),
-            Ok(Some(Reply::Error(message))) => {
-                fault!("server-rejected", "server rejected request: {message}");
-                self.pipe = None;
-                Err(RequestError::Rejected(message))
+        for attempt in 0..2 {
+            let had_pipe = self.pipe.is_some();
+            let via = if attempt == 0 { "call" } else { "call-reconnect" };
+            let pipe = self.prepare(deadline, via).ok_or(RequestError::Unsent)?;
+            match pipe.exchange(&request, deadline, || {
+                phase
+                    .compare_exchange(PENDING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            }) {
+                Ok(Some(Reply::Input(result))) => return Ok(result),
+                Ok(None) => return Err(RequestError::Unsent),
+                Ok(Some(Reply::Error(message))) => {
+                    fault!("server-rejected", "server rejected request: {message}");
+                    self.pipe = None;
+                    return Err(RequestError::Rejected(message));
+                }
+                Err(ExchangeError::DisconnectedBeforeSend(error)) => {
+                    self.pipe = None;
+                    // Cached pipe died before this request was sent (e.g. server restarted for an
+                    // update). Re-open and retry once so even the very first key succeeds cleanly.
+                    let phase_ready = phase.load(Ordering::Acquire) == PENDING
+                        || phase
+                            .compare_exchange(
+                                SUBMITTED,
+                                PENDING,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok();
+                    if attempt == 0 && had_pipe && Instant::now() < deadline && phase_ready {
+                        trace!("cached pipe disconnected before send ({error}); reconnecting");
+                        continue;
+                    }
+                    fault!("ipc-io", "pipe disconnected before send: {error}");
+                    return Err(RequestError::Unsent);
+                }
+                Err(ExchangeError::Io(error)) => {
+                    fault!("ipc-io", "pipe exchange failed: {error}");
+                    self.pipe = None;
+                    return Err(RequestError::Indeterminate);
+                }
+                Ok(Some(Reply::Control(_))) => {
+                    fault!("ipc-protocol", "unexpected control reply for input request");
+                    self.pipe = None;
+                    return Err(RequestError::Indeterminate);
+                }
             }
-            Err(error) => {
-                fault!("ipc-io", "pipe exchange failed: {error}");
-                self.pipe = None;
-                Err(RequestError::Indeterminate)
-            }
-            Ok(Some(Reply::Control(_))) => {
-                fault!("ipc-protocol", "unexpected control reply for input request");
-                self.pipe = None;
-                Err(RequestError::Indeterminate)
-            }
+        }
+        Err(RequestError::Unsent)
+    }
+}
+
+/// Ensures the installed server is starting when a Medium-integrity host cannot find the pipe.
+/// Returns true if an installed server launch was attempted (or was already triggered recently).
+fn maybe_start_installed_server() -> bool {
+    let Some(server) = peer::installed_server_exe_if_medium_integrity() else {
+        return false;
+    };
+    let now = unsafe { GetTickCount64() }.max(1);
+    let last = LAST_SERVER_LAUNCH_TICK.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < SERVER_LAUNCH_COOLDOWN_MS {
+        return true;
+    }
+    if LAST_SERVER_LAUNCH_TICK
+        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return true;
+    }
+    let mut command = Command::new(&server);
+    if let Some(dir) = server.parent() {
+        command.current_dir(dir);
+    }
+    match command
+        .arg("--start-installed")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => {
+            trace!("triggered on-demand server start");
+            true
+        }
+        Err(error) => {
+            trace!("on-demand server start failed: {error}");
+            false
         }
     }
 }

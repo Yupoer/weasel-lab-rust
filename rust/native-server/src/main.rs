@@ -41,7 +41,9 @@ enum MenuAction {
     Redeploy,
     Restart,
     RestartAndServe,
+    StartInstalled,
     CompileSelection,
+    CompileRedeploy,
     Exit,
 }
 
@@ -60,7 +62,9 @@ impl MenuAction {
             "--redeploy" => Self::Redeploy,
             "--restart" => Self::Restart,
             control::RESTART_AND_SERVE => Self::RestartAndServe,
+            control::START_INSTALLED => Self::StartInstalled,
             staged_settings::COMPILE_SELECTION => Self::CompileSelection,
+            staged_settings::COMPILE_REDEPLOY => Self::CompileRedeploy,
             "--exit" => Self::Exit,
             _ => return None,
         })
@@ -212,7 +216,35 @@ impl MenuAction {
                 control::open(logs.as_os_str())
             }
             Self::Redeploy => control::deploying(|| {
-                control::redeploy(&config, ControlAction::Redeploy)
+                let build_dir = config.user.join("build");
+                let has_build = build_dir.join("default.yaml").is_file();
+                let changes = has_build
+                    .then(|| deploy::last_build_time(&config))
+                    .flatten()
+                    .map(|at| deploy::changed_sources(&config, at));
+                if changes.as_ref().is_some_and(|c| c.is_empty()) {
+                    return control::redeploy(&config, ControlAction::Redeploy);
+                }
+                if changes
+                    .as_ref()
+                    .is_some_and(|c| !c.reach_schemas(&build_dir).unwrap_or(true))
+                {
+                    return control::redeploy(&config, ControlAction::DeployAppearance);
+                }
+                // Compile in an isolated child process so the live server keeps answering keys.
+                let stage = staged_settings::Stage::prepare_redeploy(&config, changes.as_ref())?;
+                control::redeploy(
+                    &config,
+                    ControlAction::PublishSchemaBuild {
+                        stage_id: stage.id(),
+                    },
+                )?;
+                if let Err(error) = stage.finish() {
+                    eprintln!(
+                        "Redeploy applied, but the private build could not be removed: {error}"
+                    );
+                }
+                Ok(())
             }),
             Self::Restart => {
                 control::restart(&config, &control::logs(&config, installed)?)?;
@@ -220,6 +252,9 @@ impl MenuAction {
                     control::info("小狼毫 Rust 已重新啟動。");
                 }
                 Ok(())
+            }
+            Self::StartInstalled => {
+                control::ensure_running(&config, &control::logs(&config, installed)?)
             }
             Self::RestartAndServe => {
                 control::stop(&config)?;
@@ -236,6 +271,7 @@ impl MenuAction {
                 server::run(config)
             }
             Self::CompileSelection => staged_settings::compile(&config),
+            Self::CompileRedeploy => staged_settings::compile_redeploy(&config),
             Self::Exit => control::stop(&config),
             Self::Program | Self::CheckUpdate | Self::ApplyUpdate => unreachable!(),
         }

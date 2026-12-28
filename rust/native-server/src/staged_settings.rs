@@ -5,18 +5,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use weasel_rime_engine::deploy::Changes;
 use weasel_rime_engine::{DataMode, Engine};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
 
 use crate::data::Config;
-use crate::deploy::stabilize_shared_config_times;
+use crate::deploy::{
+    collect_source_files, stabilize_shared_config_times, write_source_manifest,
+};
 
 pub(crate) const COMPILE_SELECTION: &str = "--compile-selection";
+pub(crate) const COMPILE_REDEPLOY: &str = "--compile-redeploy";
 const PREFIX: &str = ".weasel-rust-selection-";
 const COPIED: &str = ".source-build";
 const COMPILED: &str = ".compiled-build";
 const PREVIOUS: &str = "previous-build";
+const REDEPLOY_CHANGES: &str = ".redeploy-changes";
+const SOURCE_KEYS: &str = ".source-keys";
 const OWNER: &str = ".weasel-rust-owner";
 const OWNER_ID: &str = "weasel-rust-v1";
 
@@ -27,6 +33,23 @@ pub(crate) struct Stage {
 
 impl Stage {
     pub(crate) fn prepare(config: &Config) -> io::Result<Self> {
+        Self::prepare_with(config, COMPILE_SELECTION, None)
+    }
+
+    /// Compiles an incremental or full redeploy in an isolated background child process so the
+    /// live IME server never stalls typing while schemas or dictionaries are compiling.
+    pub(crate) fn prepare_redeploy(
+        config: &Config,
+        changes: Option<&Changes>,
+    ) -> io::Result<Self> {
+        Self::prepare_with(config, COMPILE_REDEPLOY, changes)
+    }
+
+    fn prepare_with(
+        config: &Config,
+        compile_arg: &str,
+        changes: Option<&Changes>,
+    ) -> io::Result<Self> {
         let id = u64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -37,7 +60,7 @@ impl Stage {
         let root = data_root(config).join(stage_name(id));
         fs::create_dir(&root)?;
         let stage = Self { root, id };
-        if let Err(error) = stage.build(config) {
+        if let Err(error) = stage.build(config, compile_arg, changes) {
             return match stage.remove() {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(io::Error::other(format!(
@@ -66,9 +89,20 @@ impl Stage {
         self.remove()
     }
 
-    fn build(&self, config: &Config) -> io::Result<()> {
+    fn build(
+        &self,
+        config: &Config,
+        compile_arg: &str,
+        changes: Option<&Changes>,
+    ) -> io::Result<()> {
         let live_build = config.user.join("build");
         let before = build_stamp(&live_build)?;
+        let source_files = collect_source_files(config)?;
+        let source_keys: Vec<String> = source_files.into_iter().map(|(key, _)| key).collect();
+        let captured_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
         copy_data(&config.shared, &self.root.join("shared"), false)?;
         copy_data(&config.user, &self.root.join("user"), false)?;
         if build_stamp(&live_build)? != before {
@@ -78,8 +112,22 @@ impl Stage {
         }
         fs::write(self.root.join(OWNER), OWNER_ID)?;
         fs::write(self.root.join(COPIED), before)?;
+        let mut keys_text = format!("{captured_at}\n");
+        for key in &source_keys {
+            keys_text.push_str(key);
+            keys_text.push('\n');
+        }
+        fs::write(self.root.join(SOURCE_KEYS), keys_text)?;
+        if let Some(changes) = changes {
+            let mut body = format!("{}\n", u8::from(changes.listing));
+            for name in &changes.names {
+                body.push_str(name);
+                body.push('\n');
+            }
+            fs::write(self.root.join(REDEPLOY_CHANGES), body)?;
+        }
         let output = Command::new(std::env::current_exe()?)
-            .arg(COMPILE_SELECTION)
+            .arg(compile_arg)
             .arg("--rime-dll")
             .arg(&config.dll)
             .arg("--data-root")
@@ -150,8 +198,85 @@ pub(crate) fn compile(config: &Config) -> io::Result<()> {
             "the private build does not match the selected schemas",
         ));
     }
+    write_staged_manifest(root, &config.user.join("build"))?;
     drop(engine);
     fs::rename(copied, root.join(COMPILED))
+}
+
+pub(crate) fn compile_redeploy(config: &Config) -> io::Result<()> {
+    let root = data_root(config);
+    let name = root.file_name().and_then(|name| name.to_str());
+    if !name.is_some_and(|name| {
+        name.strip_prefix(PREFIX)
+            .and_then(|suffix| u64::from_str_radix(suffix, 16).ok())
+            .is_some_and(|id| name == stage_name(id))
+    }) {
+        return Err(io::Error::other(
+            "expected a private redeploy build directory",
+        ));
+    }
+    let copied = root.join(COPIED);
+    require_file(&copied)?;
+    stabilize_shared_config_times(&config.shared)?;
+    let engine = unsafe {
+        Engine::open(
+            &config.dll,
+            &config.shared,
+            &config.user,
+            DataMode::AlreadyDeployed,
+        )?
+    };
+    let changes = read_redeploy_changes(&root.join(REDEPLOY_CHANGES))?;
+    match changes {
+        Some(changes) if !changes.is_empty() => {
+            engine.deploy_changes(&config.shared, &config.user, &changes)?;
+        }
+        Some(_) => {}
+        None => {
+            engine.redeploy()?;
+        }
+    }
+    if config.shared.join("weasel.yaml").is_file()
+        && !engine.deploy_config_file(c"weasel.yaml", c"config_version")
+    {
+        return Err(io::Error::other("librime could not deploy weasel.yaml"));
+    }
+    write_staged_manifest(root, &config.user.join("build"))?;
+    drop(engine);
+    fs::rename(copied, root.join(COMPILED))
+}
+
+fn read_redeploy_changes(path: &Path) -> io::Result<Option<Changes>> {
+    let Some(bytes) = contents(path)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    let listing = lines.next().is_some_and(|line| line.trim() == "1");
+    let names = lines
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    Ok(Some(Changes { names, listing }))
+}
+
+fn write_staged_manifest(stage_root: &Path, build_dir: &Path) -> io::Result<()> {
+    let Some(bytes) = contents(&stage_root.join(SOURCE_KEYS))? else {
+        return Ok(());
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    let Some(nanos) = lines.next().and_then(|line| line.trim().parse::<u128>().ok()) else {
+        return Ok(());
+    };
+    let secs = u64::try_from(nanos / 1_000_000_000).map_err(io::Error::other)?;
+    let subsec_nanos = (nanos % 1_000_000_000) as u32;
+    let deployed_at = UNIX_EPOCH + std::time::Duration::new(secs, subsec_nanos);
+    let keys: Vec<String> = lines
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    write_source_manifest(build_dir, deployed_at, &keys)
 }
 
 pub(crate) fn publish(config: &Config, id: u64) -> io::Result<()> {

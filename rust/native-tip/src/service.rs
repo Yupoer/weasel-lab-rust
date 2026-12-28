@@ -502,6 +502,7 @@ impl Shared {
                 trace!("request failed: {error:?}");
                 if let Some(activation) = &mut self.state.borrow_mut().activation {
                     activation.client.reset();
+                    activation.client.warm();
                 }
                 if let Some(indicator) = indicator {
                     indicator.update(None);

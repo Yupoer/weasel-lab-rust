@@ -191,8 +191,8 @@ fn clear_queued_behind_slow_warm_succeeds_without_dropping_pipe() {
             );
         };
         assert!(matches!(read(), Request::Open { .. }));
-        // Hold Open longer than REQUEST_BUDGET (120 ms) while Clear is already queued.
-        thread::sleep(Duration::from_millis(180));
+        // Hold Open longer than REQUEST_BUDGET (350 ms) while Clear is already queued.
+        thread::sleep(Duration::from_millis(420));
         write_ok();
         assert!(matches!(read(), Request::Clear));
         write_ok();
@@ -210,6 +210,141 @@ fn clear_queued_behind_slow_warm_succeeds_without_dropping_pipe() {
     client.warm();
     client.clear();
     assert_eq!(events.recv_timeout(test_deadline).unwrap(), "cleared");
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
+fn call_reconnects_transparently_after_server_restart() {
+    let name: Vec<_> = format!(
+        r"\\.\pipe\WeaselRust.NativeClientReconnectTest.{}",
+        std::process::id()
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    let server_name = name.clone();
+    let create_pipe = move || {
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                server_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS,
+                2,
+                MAX_MESSAGE as u32,
+                MAX_MESSAGE as u32,
+                0,
+                null(),
+            )
+        };
+        assert_ne!(pipe, INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
+        unsafe { OwnedHandle::from_raw_handle(pipe) }
+    };
+
+    let pipe1 = create_pipe();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let test_deadline = Duration::from_secs(5);
+    let peer = thread::spawn(move || {
+        let serve_one = |pipe: &OwnedHandle| {
+            let raw = pipe.as_raw_handle();
+            assert!(unsafe {
+                ConnectNamedPipe(raw, null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED
+            });
+            let mut buffer = [0u8; 512];
+            let mut count = 0;
+            assert_ne!(
+                unsafe {
+                    ReadFile(
+                        raw,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as u32,
+                        &mut count,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            decode_request(&buffer[..count as usize]).unwrap()
+        };
+        let reply_frame = |pipe: &OwnedHandle, handled: bool| {
+            let response = encode(&Reply::Input(Frame {
+                handled,
+                ascii_mode: false,
+                commit: None,
+                composition: None,
+                menu: None,
+                colors: Default::default(),
+            }))
+            .unwrap();
+            let mut written = 0;
+            assert_ne!(
+                unsafe {
+                    WriteFile(
+                        pipe.as_raw_handle(),
+                        response.as_ptr(),
+                        response.len() as u32,
+                        &mut written,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+        };
+
+        // First server instance accepts Open, then exits (drops pipe1) and new server opens pipe2.
+        assert!(matches!(serve_one(&pipe1), Request::Open { .. }));
+        reply_frame(&pipe1, false);
+        let pipe2 = create_pipe();
+        drop(pipe1);
+        ready_tx.send(()).unwrap();
+
+        // Second server instance receives the reconnected Open and the retried Key!
+        assert!(matches!(serve_one(&pipe2), Request::Open { .. }));
+        reply_frame(&pipe2, false);
+        let mut buffer = [0u8; 512];
+        let mut count = 0;
+        assert_ne!(
+            unsafe {
+                ReadFile(
+                    pipe2.as_raw_handle(),
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    &mut count,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        assert!(matches!(
+            decode_request(&buffer[..count as usize]).unwrap(),
+            Request::Key {
+                keysym: 0x61,
+                modifiers: 0
+            }
+        ));
+        reply_frame(&pipe2, true);
+    });
+
+    let mut client = Client {
+        pipe_name: name.into(),
+        open_request: encode(&Request::Open {
+            application: "native-client-reconnect-test.exe".into(),
+        })
+        .unwrap()
+        .into(),
+        queue: None,
+    };
+    client.warm();
+    ready_rx.recv_timeout(test_deadline).unwrap();
+    // Give the OS a moment to propagate the closed server handle before the next key arrives.
+    thread::sleep(Duration::from_millis(20));
+    let frame = client
+        .request(Request::Key {
+            keysym: 0x61,
+            modifiers: 0,
+        })
+        .expect("first key after server restart should reconnect and succeed");
+    assert!(frame.handled);
     drop(client);
     peer.join().unwrap();
 }

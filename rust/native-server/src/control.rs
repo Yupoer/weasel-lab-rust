@@ -19,12 +19,14 @@ use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, ReleaseMutex,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub(crate) const RESTART_AND_SERVE: &str = "--restart-and-serve";
+pub(crate) const START_INSTALLED: &str = "--start-installed";
 
 pub(crate) fn call(config: &Config, action: ControlAction) -> io::Result<ControlResult> {
     let user_directory = config
@@ -141,6 +143,55 @@ pub(crate) fn restart(config: &Config, log_dir: &Path) -> io::Result<()> {
         // Only the pipe's creation is polled. Once connected, Ready waits for the engine.
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Starts the installed server if no instance is currently starting or running in this session.
+/// Serialized with a session-local launch mutex so simultaneous TIP triggers never double-spawn
+/// or truncate an active server's log files.
+pub(crate) fn ensure_running(config: &Config, log_dir: &Path) -> io::Result<()> {
+    let pipe = pipe_name()?;
+    if crate::server::instance_exists(&pipe) {
+        return Ok(());
+    }
+    let launch_name = crate::server::instance_mutex_name(&pipe, "Launch");
+    let mutex = unsafe { CreateMutexW(null(), 0, launch_name.as_ptr()) };
+    if mutex.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mutex = unsafe { OwnedHandle::from_raw_handle(mutex) };
+    let wait = unsafe { WaitForSingleObject(mutex.as_raw_handle(), 5000) };
+    // WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership of the mutex.
+    if wait != WAIT_OBJECT_0 && wait != 0x80 {
+        return Ok(());
+    }
+    let result = (|| {
+        if crate::server::instance_exists(&pipe) {
+            return Ok(());
+        }
+        fs::create_dir_all(log_dir)?;
+        let program = std::env::current_exe()?;
+        let root = config.user.parent().expect("validated Rust runtime root");
+        let mut child = Command::new(program)
+            .arg("--rime-dll")
+            .arg(&config.dll)
+            .arg("--data-root")
+            .arg(root)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(File::create(log_dir.join("server.stdout"))?)
+            .stderr(File::create(log_dir.join("server.stderr"))?)
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if crate::server::instance_exists(&pipe) || child.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    })();
+    unsafe { ReleaseMutex(mutex.as_raw_handle()) };
+    result
 }
 
 pub(crate) fn open(target: &OsStr) -> io::Result<()> {

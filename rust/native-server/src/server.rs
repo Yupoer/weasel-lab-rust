@@ -1,14 +1,11 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::{CStr, CString};
-use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
 use std::ptr;
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use weasel_native_protocol::{
     Candidate, Composition, ControlAction, ControlResult, DictionaryAction, Frame, MAX_MESSAGE,
@@ -20,19 +17,18 @@ use weasel_rime_engine::{Config as RimeConfig, DataMode, Engine, KeyEvent, Sessi
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, NTSTATUS, SYSTEMTIME,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
-};
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThread,
-    MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, ProcessMemoryPriority, SetPriorityClass,
-    SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, OpenMutexW, ProcessMemoryPriority,
+    SetPriorityClass, SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
 use crate::data::{Config, installed_root};
-use crate::deploy::stabilize_shared_config_times;
+use crate::deploy::{
+    changed_sources, last_build_time, save_source_manifest, stabilize_shared_config_times,
+};
 use crate::dictionary;
 use crate::frontend::{self, INLINE, LABEL_FORMAT};
 use crate::pipe::Pipe;
@@ -250,18 +246,33 @@ enum SettingsReload {
     PreparedBuild(u64),
 }
 
-/// Reserves a session-local single-instance lock before loading Rime, so a duplicate server
-/// fails immediately without exposing the named pipe while dictionaries are still warming up.
-fn reserve_instance(pipe_name: &[u16]) -> io::Result<OwnedHandle> {
+pub(crate) fn instance_mutex_name(pipe_name: &[u16], role: &str) -> Vec<u16> {
     let raw = String::from_utf16_lossy(pipe_name.strip_suffix(&[0]).unwrap_or(pipe_name));
     let suffix = raw
         .strip_prefix(r"\\.\pipe\")
         .unwrap_or(&raw)
         .replace('\\', "_");
-    let mutex_name: Vec<u16> = format!(r"Local\{suffix}.Instance")
+    format!(r"Local\{suffix}.{role}")
         .encode_utf16()
         .chain([0])
-        .collect();
+        .collect()
+}
+
+/// True when a server instance for `pipe_name` is already starting or running in this session.
+pub(crate) fn instance_exists(pipe_name: &[u16]) -> bool {
+    let mutex_name = instance_mutex_name(pipe_name, "Instance");
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    true
+}
+
+/// Reserves a session-local single-instance lock before loading Rime, so a duplicate server
+/// fails immediately without exposing the named pipe while dictionaries are still warming up.
+fn reserve_instance(pipe_name: &[u16]) -> io::Result<OwnedHandle> {
+    let mutex_name = instance_mutex_name(pipe_name, "Instance");
     let handle = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
@@ -352,12 +363,13 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
     let mut pending_settings = None;
     let mut deployed_at = last_build_time(&config);
     // `_` keeps the engine's lifetime; a `'_` here would ask for any lifetime instead.
-    let mut redeploy = |sessions: &mut HashMap<Peer, _>,
-                        resident: &mut Option<_>,
-                        frontend: &mut Option<_>,
-                        colors: &mut PanelColors,
-                        rebuild: Rebuild| {
-        let changes = match (rebuild, deployed_at) {
+    let redeploy = |sessions: &mut HashMap<Peer, _>,
+                    resident: &mut Option<_>,
+                    frontend: &mut Option<_>,
+                    colors: &mut PanelColors,
+                    deployed_at: &mut Option<SystemTime>,
+                    rebuild: Rebuild| {
+        let changes = match (rebuild, *deployed_at) {
             (Rebuild::IfChanged, Some(at)) if schema_loaded(&engine) => {
                 Some(changed_sources(&config, at))
             }
@@ -405,7 +417,12 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             deploy_appearance(&engine, &config)
         })();
         if result.is_ok() {
-            deployed_at = started;
+            *deployed_at = started;
+            if let Some(at) = started
+                && let Err(error) = save_source_manifest(&config, at)
+            {
+                log!(stderr, "Could not save deploy source manifest: {error}");
+            }
         }
         // Reload the dictionaries before replying, so no application's first key waits for it.
         if resident.is_none() {
@@ -425,6 +442,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             &mut resident,
             &mut frontend,
             &mut colors,
+            &mut deployed_at,
             Rebuild::Always,
         );
         health.record("輸入法啟動時沒有載入輸入方案", result);
@@ -473,6 +491,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                             &mut resident,
                             &mut frontend,
                             &mut colors,
+                            &mut deployed_at,
                             Rebuild::IfChanged,
                         )
                         .map(|()| ControlResult::Done),
@@ -645,6 +664,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                             &mut resident,
                             &mut frontend,
                             &mut colors,
+                            &mut deployed_at,
                             Rebuild::Always,
                         );
                         health.record("偵測到無法輸入中文", result);
@@ -667,7 +687,9 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             })
         {
             let (reload, reply) = pending_settings.take().expect("a settings save is pending");
-            resident = None;
+            if !matches!(reload, SettingsReload::Appearance) {
+                resident = None;
+            }
             for peer in sessions.values_mut() {
                 if let Some(session) = peer.session.take() {
                     peer.saved_mode = Some(session.engine.is_ascii());
@@ -685,7 +707,10 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                         }
                         deploy_appearance(&engine, &config)?;
                     }
-                    SettingsReload::PreparedBuild(id) => staged_settings::publish(&config, id)?,
+                    SettingsReload::PreparedBuild(id) => {
+                        staged_settings::publish(&config, id)?;
+                        deployed_at = last_build_time(&config);
+                    }
                 }
                 Ok(ControlResult::Done)
             })();
@@ -709,85 +734,6 @@ const SLOW_REQUEST: Duration = Duration::from_millis(100);
 enum Rebuild {
     Always,
     IfChanged,
-}
-
-/// librime records in user.yaml when its last full deploy finished.
-fn last_build_time(config: &Config) -> Option<SystemTime> {
-    let user = fs::read_to_string(config.user.join("user.yaml")).ok()?;
-    let seconds = user
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("last_build_time:"))?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(UNIX_EPOCH + Duration::from_secs(seconds))
-}
-
-/// The data sources written, replaced, added or removed since `deployed_at`. Build output, user
-/// databases and the state librime writes itself are not sources.
-fn changed_sources(config: &Config, deployed_at: SystemTime) -> Changes {
-    let changed = |path: &Path| change_time(path).is_none_or(|at| at > deployed_at);
-    let mut changes = Changes::default();
-    let mut directories = vec![config.shared.clone(), config.user.clone()];
-    // A directory's change time moves when an entry is added, removed or renamed.
-    changes.listing = directories.iter().any(|root| changed(root));
-    while let Some(directory) = directories.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            changes.listing = true;
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                changes.listing = true;
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            let skip = ["build", "sync", "trash", "user.yaml", "installation.yaml"]
-                .iter()
-                .any(|own| name == *own)
-                || name.ends_with(".userdb");
-            if skip && (directory == config.user || directory == config.shared) {
-                continue;
-            }
-            let path = entry.path();
-            if changed(&path) {
-                changes.names.insert(name);
-            }
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                directories.push(path);
-            }
-        }
-    }
-    changes
-}
-
-/// NTFS moves a file's change time on every write, rename and replacement, and nothing can set
-/// it back. A copied file keeps its source's modification time, which can predate the last build.
-fn change_time(path: &Path) -> Option<SystemTime> {
-    let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-        .ok()?;
-    let mut basic = FILE_BASIC_INFO::default();
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileBasicInfo,
-            (&raw mut basic).cast(),
-            size_of_val(&basic) as u32,
-        )
-    } == 0
-    {
-        return None;
-    }
-    // FILETIME counts 100 ns intervals from 1601.
-    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
-    let since_unix = u64::try_from(basic.ChangeTime)
-        .ok()?
-        .checked_sub(UNIX_EPOCH_AS_FILETIME)?;
-    Some(UNIX_EPOCH + Duration::from_nanos(since_unix * 100))
 }
 
 /// Watches for the "only English comes out" failure: in Chinese mode, plain lowercase letters that
@@ -1095,8 +1041,9 @@ fn disarm(session: &mut Session<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Health, Repair, changed_sources, last_build_time, local_timestamp};
+    use super::{Health, Repair, local_timestamp};
     use crate::data::Config;
+    use crate::deploy::{changed_sources, last_build_time};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use weasel_rime_engine::DataMode;
 
