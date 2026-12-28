@@ -1,5 +1,5 @@
 use crate::ModuleRef;
-use crate::candidates::Panel;
+use crate::candidates::{Anchor, Panel};
 use crate::service::{Composition, Shared, Target};
 use weasel_native_client::{fault, trace};
 use std::cell::RefCell;
@@ -7,8 +7,17 @@ use std::mem::ManuallyDrop;
 use std::ptr;
 use std::rc::{Rc, Weak};
 use weasel_native_protocol::Frame;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::*;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowRect,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 use windows::core::{BOOL, Interface, Ref, Result, implement};
 
 type Edit = Box<dyn FnOnce(u32) -> Result<()>>;
@@ -219,7 +228,8 @@ fn render_frame(shared: &Rc<Shared>, target: &Rc<Target>, cookie: u32, frame: Fr
                 menu,
                 colors,
             },
-            caret_rect(target, cookie),
+            resolve_anchor(target, cookie),
+            context_window(&target.context),
         );
     } else {
         shared.hide(target);
@@ -320,17 +330,189 @@ pub(crate) fn selection_left_composition(target: &Target, cookie: u32) -> Result
     })
 }
 
-fn caret_rect(target: &Target, cookie: u32) -> Option<RECT> {
-    let range = selection(&target.context, cookie).ok()??;
-    unsafe { range.Collapse(cookie, TF_ANCHOR_END).ok()? };
-    let view = unsafe { target.context.GetActiveView().ok()? };
-    let mut rect = RECT::default();
-    let mut clipped = BOOL::default();
-    unsafe {
-        view.GetTextExt(cookie, &range, &mut rect, &mut clipped)
-            .ok()?
+fn resolve_anchor(target: &Target, cookie: u32) -> Option<Anchor> {
+    let virtual_screen = virtual_screen_rect();
+    let view = unsafe { target.context.GetActiveView() }.ok();
+
+    if let Some(view) = &view
+        && let Some(rect) = tsf_caret_rect(target, view, cookie, virtual_screen)
+    {
+        return Some(Anchor::Caret(rect));
+    }
+    if let Some(rect) = win32_caret_rect(virtual_screen) {
+        return Some(Anchor::Caret(rect));
+    }
+    fallback_surface(target, view.as_ref(), virtual_screen)
+        .map(|surface| Anchor::Fallback(fallback_anchor_for_surface(surface)))
+}
+
+fn tsf_caret_rect(
+    target: &Target,
+    view: &ITfContextView,
+    cookie: u32,
+    virtual_screen: Option<RECT>,
+) -> Option<RECT> {
+    let probe = |range: ITfRange, anchor: TfAnchor| -> Option<RECT> {
+        unsafe { range.Collapse(cookie, anchor).ok()? };
+        let mut rect = RECT::default();
+        let mut clipped = BOOL::default();
+        unsafe { view.GetTextExt(cookie, &range, &mut rect, &mut clipped).ok()? };
+        is_usable_caret(rect, virtual_screen).then_some(rect)
     };
-    (rect.bottom > rect.top).then_some(rect)
+    if let Some(range) = selection(&target.context, cookie).ok().flatten()
+        && let Some(rect) = probe(range, TF_ANCHOR_END)
+    {
+        return Some(rect);
+    }
+    let composition = target.composition.borrow().as_ref().map(|c| c.handle().clone());
+    if let Some(composition) = composition
+        && let Ok(range) = unsafe { composition.GetRange() }
+        && let Some(rect) = probe(range, TF_ANCHOR_START)
+    {
+        return Some(rect);
+    }
+    None
+}
+
+fn win32_caret_rect(virtual_screen: Option<RECT>) -> Option<RECT> {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info).ok()? };
+    if info.hwndCaret.is_invalid() || info.rcCaret == RECT::default() {
+        return None;
+    }
+    let mut top_left = POINT {
+        x: info.rcCaret.left,
+        y: info.rcCaret.top,
+    };
+    let mut bottom_right = POINT {
+        x: info.rcCaret.right,
+        y: info.rcCaret.bottom,
+    };
+    if !unsafe { ClientToScreen(info.hwndCaret, &mut top_left).as_bool() }
+        || !unsafe { ClientToScreen(info.hwndCaret, &mut bottom_right).as_bool() }
+    {
+        return None;
+    }
+    let rect = RECT {
+        left: top_left.x,
+        top: top_left.y,
+        right: bottom_right.x,
+        bottom: bottom_right.y,
+    };
+    is_usable_caret(rect, virtual_screen).then_some(rect)
+}
+
+fn fallback_surface(
+    target: &Target,
+    view: Option<&ITfContextView>,
+    virtual_screen: Option<RECT>,
+) -> Option<RECT> {
+    if let Some(view) = view
+        && let Ok(rect) = unsafe { view.GetScreenExt() }
+        && is_usable_surface(rect, virtual_screen)
+    {
+        return Some(rect);
+    }
+    if let Some(hwnd) = context_window(&target.context) {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+            && is_usable_surface(rect, virtual_screen)
+        {
+            return Some(rect);
+        }
+    }
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    unsafe { GetMonitorInfoW(primary, &mut monitor).as_bool() }.then_some(monitor.rcWork)
+}
+
+fn context_window(context: &ITfContext) -> Option<HWND> {
+    unsafe { context.GetActiveView().ok().and_then(|view| view.GetWnd().ok()) }
+        .filter(|hwnd| !hwnd.is_invalid())
+        .or_else(|| {
+            let focus = unsafe { GetFocus() };
+            (!focus.is_invalid()).then_some(focus)
+        })
+        .or_else(|| {
+            let foreground = unsafe { GetForegroundWindow() };
+            (!foreground.is_invalid()).then_some(foreground)
+        })
+}
+
+fn virtual_screen_rect() -> Option<RECT> {
+    let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    Some(RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
+fn is_usable_caret(rect: RECT, virtual_screen: Option<RECT>) -> bool {
+    if rect == RECT::default() || rect.right < rect.left || rect.bottom < rect.top {
+        return false;
+    }
+    if let Some(screen) = virtual_screen {
+        const TOLERANCE: i32 = 64;
+        if rect.left < screen.left - TOLERANCE
+            || rect.left > screen.right + TOLERANCE
+            || rect.top < screen.top - TOLERANCE
+            || rect.top > screen.bottom + TOLERANCE
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_usable_surface(rect: RECT, virtual_screen: Option<RECT>) -> bool {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return false;
+    }
+    if let Some(screen) = virtual_screen
+        && (rect.right <= screen.left
+            || rect.left >= screen.right
+            || rect.bottom <= screen.top
+            || rect.top >= screen.bottom)
+    {
+        return false;
+    }
+    true
+}
+
+fn fallback_anchor_for_surface(surface: RECT) -> RECT {
+    // A small rect is a text control; anchor directly to its left edge and height.
+    if surface.bottom - surface.top <= 160 {
+        return RECT {
+            left: surface.left,
+            top: surface.top,
+            right: surface.left,
+            bottom: surface.bottom,
+        };
+    }
+    // A large rect is a full app or game window; anchor cleanly near its bottom-left.
+    const MARGIN: i32 = 24;
+    let x = (surface.left + MARGIN).min(surface.right);
+    let y = (surface.bottom - MARGIN).max(surface.top);
+    RECT {
+        left: x,
+        top: y,
+        right: x,
+        bottom: y,
+    }
 }
 
 pub(crate) fn reposition(target: &Rc<Target>, id: u32) -> Result<()> {
@@ -342,9 +524,51 @@ pub(crate) fn reposition(target: &Rc<Target>, id: u32) -> Result<()> {
         move |cookie| {
             let presentation = owner.presentation.borrow().clone();
             if let Some(presentation) = presentation {
-                presentation.anchor(caret_rect(&owner, cookie));
+                presentation.anchor(
+                    resolve_anchor(&owner, cookie),
+                    context_window(&owner.context),
+                );
             }
             Ok(())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn usable_caret_accepts_zero_height_points_and_rejects_sentinels() {
+        let screen = Some(rect(-1920, 0, 2560, 1440));
+        assert!(is_usable_caret(rect(400, 500, 402, 524), screen));
+        assert!(is_usable_caret(rect(400, 500, 400, 500), screen));
+        assert!(is_usable_caret(rect(-900, 400, -900, 400), screen));
+        assert!(!is_usable_caret(rect(0, 0, 0, 0), screen));
+        assert!(!is_usable_caret(rect(400, 524, 402, 500), screen));
+        assert!(!is_usable_caret(rect(-32000, -32000, -31998, -31980), screen));
+    }
+
+    #[test]
+    fn fallback_anchor_tracks_text_controls_and_insets_fullscreen_windows() {
+        let textbox = rect(300, 900, 700, 932);
+        assert_eq!(
+            fallback_anchor_for_surface(textbox),
+            rect(300, 900, 300, 932)
+        );
+        let fullscreen = rect(0, 0, 2560, 1440);
+        assert_eq!(
+            fallback_anchor_for_surface(fullscreen),
+            rect(24, 1416, 24, 1416)
+        );
+    }
 }

@@ -6,8 +6,9 @@ use windows::Win32::System::Diagnostics::Debug::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, HTCLIENT, IsWindow, IsWindowVisible, SendMessageW, WINDOW_EX_STYLE,
-    WM_LBUTTONDOWN,
+    GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowRect, HTCLIENT, IsWindow,
+    IsWindowVisible, LWA_ALPHA, SendMessageW, SetLayeredWindowAttributes, WINDOW_EX_STYLE,
+    WM_LBUTTONDOWN, WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 
 #[test]
@@ -39,12 +40,15 @@ fn popup_renders_preedit_and_selects_a_candidate_without_taking_focus() {
     let window = Rc::new_cyclic(|weak: &Weak<CandidateWindow>| {
         let weak = weak.clone();
         let clicked = clicked.clone();
-        CandidateWindow::new(Rc::new(move |index| {
-            clicked.set(Some(index));
-            if let Some(window) = weak.upgrade() {
-                window.hide();
-            }
-        }))
+        CandidateWindow::new(
+            None,
+            Rc::new(move |index| {
+                clicked.set(Some(index));
+                if let Some(window) = weak.upgrade() {
+                    window.hide();
+                }
+            }),
+        )
         .unwrap()
     });
     let hwnd = window.state.hwnd.get().unwrap();
@@ -193,6 +197,120 @@ fn popup_renders_preedit_and_selects_a_candidate_without_taking_focus() {
     assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
     unsafe {
         DestroyWindow(input).unwrap();
+        SetErrorMode(error_mode);
+    }
+}
+
+#[test]
+fn owned_popup_stays_above_borderless_fullscreen_topmost_owner_without_promoting_normal_windows() {
+    let error_mode =
+        unsafe { SetErrorMode(THREAD_ERROR_MODE(GetErrorMode()) | SEM_NOGPFAULTERRORBOX) };
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let primary = MonitorFromRect(&RECT::default(), MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(primary, &mut monitor).ok().unwrap();
+    }
+    let full = monitor.rcMonitor;
+    let create_host = |ex_style: WINDOW_EX_STYLE| unsafe {
+        let hwnd = CreateWindowExW(
+            ex_style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            w!("STATIC"),
+            PCWSTR::null(),
+            WS_POPUP | WS_VISIBLE,
+            full.left,
+            full.top,
+            full.right - full.left,
+            full.bottom - full.top,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA);
+        hwnd
+    };
+    let is_above = |upper: HWND, lower: HWND| -> bool {
+        let mut current = unsafe { GetWindow(upper, GW_HWNDNEXT) };
+        while let Ok(hwnd) = current {
+            if hwnd == lower {
+                return true;
+            }
+            current = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+        }
+        false
+    };
+
+    let composition = Composition {
+        preedit: "ㄅㄚ".into(),
+        selection: 0.."ㄅㄚ".len(),
+        caret: "ㄅㄚ".len(),
+        inline: false,
+    };
+    let colors = PanelColors::default();
+
+    // Borderless fullscreen topmost game window: owned popup must stay above it even if the game
+    // reasserts HWND_TOPMOST, and must accept a zero-height point anchor (CFS_POINT).
+    let game = create_host(WS_EX_TOPMOST);
+    let popup = CandidateWindow::new(Some(game), Rc::new(|_| {})).unwrap();
+    let popup_hwnd = popup.state.hwnd.get().unwrap();
+    assert_eq!(unsafe { GetWindow(popup_hwnd, GW_OWNER) }.ok(), Some(game));
+    let point_anchor = RECT {
+        left: full.left + 24,
+        top: full.bottom - 24,
+        right: full.left + 24,
+        bottom: full.bottom - 24,
+    };
+    popup
+        .show(Some(&composition), None, &colors, point_anchor)
+        .unwrap();
+    assert!(unsafe { IsWindowVisible(popup_hwnd).as_bool() });
+    assert!(is_above(popup_hwnd, game));
+    unsafe {
+        SetWindowPos(
+            game,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .unwrap();
+    }
+    assert!(
+        is_above(popup_hwnd, game),
+        "owned popup must stay above a topmost fullscreen game"
+    );
+    drop(popup);
+
+    // Regular non-topmost host window: owning a topmost popup must not promote the host itself
+    // to WS_EX_TOPMOST.
+    let normal = create_host(WINDOW_EX_STYLE::default());
+    assert_eq!(
+        unsafe { GetWindowLongPtrW(normal, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0,
+        0
+    );
+    let popup = CandidateWindow::new(Some(normal), Rc::new(|_| {})).unwrap();
+    let popup_hwnd = popup.state.hwnd.get().unwrap();
+    popup
+        .show(Some(&composition), None, &colors, point_anchor)
+        .unwrap();
+    assert!(unsafe { IsWindowVisible(popup_hwnd).as_bool() });
+    assert!(is_above(popup_hwnd, normal));
+    assert_eq!(
+        unsafe { GetWindowLongPtrW(normal, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0,
+        0,
+        "owning the candidate popup must not promote a normal window to WS_EX_TOPMOST"
+    );
+    drop(popup);
+
+    unsafe {
+        DestroyWindow(normal).unwrap();
+        DestroyWindow(game).unwrap();
         SetErrorMode(error_mode);
     }
 }

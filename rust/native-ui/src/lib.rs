@@ -15,14 +15,16 @@ use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleHandleExW,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST,
-    IDC_ARROW, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW,
-    WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GWLP_USERDATA, GetAncestor,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic,
+    IsWindow, IsWindowVisible, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    UnregisterClassW, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -32,6 +34,7 @@ use rendering::{Layout, Renderer};
 /// A nonactivating candidate popup owned by the creating TSF thread.
 pub struct CandidateWindow {
     state: Rc<WindowState>,
+    owner: Option<HWND>,
     renderer: Renderer,
     _class: WindowClass,
 }
@@ -44,8 +47,11 @@ struct WindowState {
 
 impl CandidateWindow {
     /// `on_select` receives the zero-based candidate index within the displayed page.
-    pub fn new(on_select: Rc<dyn Fn(usize)>) -> Result<Self> {
+    /// `owner` is sanitized to a visible same-thread window so the popup stays above
+    /// topmost/borderless fullscreen hosts without cross-thread input attachment.
+    pub fn new(owner: Option<HWND>, on_select: Rc<dyn Fn(usize)>) -> Result<Self> {
         let renderer = Renderer::new()?;
+        let owner = owner.and_then(resolve_owner);
         let state = Rc::new(WindowState {
             hwnd: Cell::new(None),
             layout: RefCell::new(None),
@@ -54,7 +60,7 @@ impl CandidateWindow {
         let class = WindowClass::register(Rc::as_ptr(&state))?;
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class.name,
                 w!("Weasel Rust Candidates"),
                 WS_POPUP,
@@ -62,7 +68,7 @@ impl CandidateWindow {
                 0,
                 0,
                 0,
-                None,
+                owner,
                 None,
                 Some(class.instance),
                 None,
@@ -71,6 +77,7 @@ impl CandidateWindow {
         state.hwnd.set(Some(hwnd));
         let window = Self {
             state,
+            owner,
             renderer,
             _class: class,
         };
@@ -82,6 +89,14 @@ impl CandidateWindow {
             }
         }
         Ok(window)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.state.hwnd.get().is_some()
+    }
+
+    pub fn owner(&self) -> Option<HWND> {
+        self.owner
     }
 
     /// Presents the popup preedit and any candidates at the caret without taking focus.
@@ -115,28 +130,47 @@ impl CandidateWindow {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let dpi = unsafe {
-            let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
-            GetMonitorInfoW(monitor, &mut monitor_info).ok()?;
-            let focus = GetFocus();
-            GetDpiForWindow(if focus.is_invalid() { hwnd } else { focus }) as i32
+        let probe = RECT {
+            left: anchor.left,
+            top: anchor.top,
+            right: anchor.right.max(anchor.left + 1),
+            bottom: anchor.bottom.max(anchor.top + 1),
         };
-        let work = monitor_info.rcWork;
+        let dpi = unsafe {
+            let monitor = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &mut monitor_info).ok()?;
+            let source = self.owner.unwrap_or_else(|| {
+                let focus = GetFocus();
+                if focus.is_invalid() { hwnd } else { focus }
+            });
+            match GetDpiForWindow(source) {
+                0 => match GetDpiForWindow(hwnd) {
+                    0 => 96,
+                    value => value as i32,
+                },
+                value => value as i32,
+            }
+        };
+        let bounds = if owner_covers_monitor(self.owner, monitor_info.rcMonitor) {
+            monitor_info.rcMonitor
+        } else {
+            monitor_info.rcWork
+        };
         let available = SIZE {
-            cx: work.right - work.left,
-            cy: work.bottom - work.top,
+            cx: bounds.right - bounds.left,
+            cy: bounds.bottom - bounds.top,
         };
         let layout = self.renderer.measure(dpi, composition, menu, available)?;
         let SIZE { cx, cy } = layout.size;
         let gap = (4 * dpi + 48) / 96;
-        let left = anchor.left.clamp(work.left, work.right - cx);
+        let left = anchor.left.clamp(bounds.left, bounds.right - cx);
         let below = anchor.bottom + gap;
-        let top = if below + cy <= work.bottom {
+        let top = if below + cy <= bounds.bottom {
             below
         } else {
             anchor.top - gap - cy
         }
-        .clamp(work.top, work.bottom - cy);
+        .clamp(bounds.top, bounds.bottom - cy);
 
         self.renderer
             .draw(&layout, colors)?
@@ -173,6 +207,39 @@ impl Drop for CandidateWindow {
             }
         }
     }
+}
+
+pub fn resolve_owner(candidate: HWND) -> Option<HWND> {
+    let current_thread = unsafe { GetCurrentThreadId() };
+    let usable = |hwnd: HWND| {
+        !hwnd.is_invalid()
+            && unsafe { IsWindow(Some(hwnd)).as_bool() }
+            && unsafe { IsWindowVisible(hwnd).as_bool() }
+            && !unsafe { IsIconic(hwnd).as_bool() }
+            && unsafe { GetWindowThreadProcessId(hwnd, None) } == current_thread
+    };
+    let root = unsafe { GetAncestor(candidate, GA_ROOT) };
+    if usable(root) {
+        Some(root)
+    } else if usable(candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn owner_covers_monitor(owner: Option<HWND>, monitor: RECT) -> bool {
+    let Some(hwnd) = owner else {
+        return false;
+    };
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    rect.left <= monitor.left
+        && rect.top <= monitor.top
+        && rect.right >= monitor.right
+        && rect.bottom >= monitor.bottom
 }
 
 struct WindowClass {
