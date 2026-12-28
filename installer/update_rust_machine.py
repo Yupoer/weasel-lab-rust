@@ -19,13 +19,14 @@ UPDATABLE = [
     r"x86\weasel_rust_tip.dll",
     "weasel-native-server.exe",
     "weasel-native-register.exe",
+    "rime.dll",
     "win_utils.py",
     "start_rust_server.py",
     "enable_rust_user.py",
     "uninstall_weasel_rust.py",
 ]
 
-ALL_FILES = UPDATABLE + [".weasel-rust-registration", "rime.dll"]
+ALL_FILES = UPDATABLE + [".weasel-rust-registration"]
 
 OBSOLETE_PS1_FILES = [
     "start-rust-server.ps1",
