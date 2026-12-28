@@ -29,7 +29,8 @@ def ensure_signin_task(python_exe: Path) -> None:
     script = Path(__file__).resolve()
     raw = query.stdout or b""
     decoded = raw.decode("utf-16" if b"\x00" in raw[:64] else "utf-8", errors="replace")
-    needs_register = query.returncode != 0 or str(script).lower() not in decoded.lower()
+    registered = decoded.lower()
+    needs_register = query.returncode != 0 or any(str(p).lower() not in registered for p in (python_exe, script))
     if not needs_register:
         return
     conhost = win_utils.windir() / "System32" / "conhost.exe"

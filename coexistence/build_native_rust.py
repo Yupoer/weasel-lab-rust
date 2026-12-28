@@ -38,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
         ),
     ]
 
+    # A new computer may lack the Visual C++ Redistributable, so link the C runtime into every binary.
+    rustflags = ["-C", "target-feature=+crt-static"]
+
     prior_target = os.environ.get("CARGO_TARGET_DIR")
     prior_flags = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
     try:
@@ -47,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
             target_dir = pkg_root / "target"
             env = os.environ.copy()
             env["CARGO_TARGET_DIR"] = str(target_dir)
+            env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(rustflags)
             cmd = [
                 "cargo",
                 "build",
@@ -65,9 +69,8 @@ def main(argv: list[str] | None = None) -> int:
         env = os.environ.copy()
         tip_target_dir = ROOT / "rust" / "native-tip" / "target"
         env["CARGO_TARGET_DIR"] = str(tip_target_dir)
-        if args.x86_sysroot:
-            sysroot = str(Path(args.x86_sysroot).resolve())
-            env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(["--sysroot", sysroot])
+        sysroot = ["--sysroot", str(Path(args.x86_sysroot).resolve())] if args.x86_sysroot else []
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([*rustflags, *sysroot])
         proc = subprocess.run(
             [
                 "cargo",

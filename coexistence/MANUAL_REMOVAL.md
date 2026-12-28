@@ -86,7 +86,8 @@ and arrange a separately reviewed host inspection; do not weaken the check.
   Module-absence and cleanup evidence must cover both roots. Do not use the old
   single-root uninstall plan against a v2 installation; the automatic gate stays
   closed. Never recursively delete either family/Program Files parent.
-- Preserved user root: `C:\Users\example\AppData\Roaming\Rime-WeaselLab`.
+- Preserved user root: `%APPDATA%\Rime-WeaselLab`. The full path differs on each
+  computer and account; resolve it as the user who installed Lab.
 - Installation identity: `{8089EBCF-BBAD-4B83-B260-6230F9671D2C}`.
 - CLSID: `{7EC5F598-3354-4E6E-8FB5-2981D6B1EA65}`.
 - Profile: `{4B15104A-50FE-4180-869A-73A46F958F28}`. DLL registration internally

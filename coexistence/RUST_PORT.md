@@ -2,24 +2,24 @@
 
 ## Install on any Windows computer
 
-Nothing in the installer is tied to one machine: program files go to `%ProgramW6432%\WeaselRustLab`, per-user data and logs to `%LOCALAPPDATA%\WeaselRustLab`. The 2026-11-15 handoff below describes the original workstation, which used `D:\WeaselRustLabData`; the current scripts and server no longer read that path.
+Nothing in the installer is tied to one machine: program files go to `%ProgramW6432%\WeaselRustLab`, per-user data and logs to `%LOCALAPPDATA%\WeaselRustLab`. The 2026-11-15 handoff below describes the original workstation, which used a custom data root on a second drive (`<old data root>` below); the current scripts and server no longer read that path.
 
-Requirements: Windows 10 1709+ / 11 x64, Visual Studio 2022 Build Tools (C++ and Windows SDK), Rust with the `x86_64-pc-windows-msvc` and `i686-pc-windows-msvc` targets, and a trusted librime 1.17.0 x64 `rime.dll` with the Lua plugin (the one in an installed Weasel Lab is found automatically).
+Requirements: Windows 10 1709+ / 11 x64 with Chinese (Taiwan) already in the Windows language list, Python 3.10+ with the `py` launcher, Visual Studio 2022 Build Tools (C++ and Windows SDK), Rust with the `x86_64-pc-windows-msvc` and `i686-pc-windows-msvc` targets, and a trusted librime 1.17.0 x64 `rime.dll` with the Lua plugin (the one in an installed Weasel Lab is found automatically).
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File coexistence\Build-NativeRust.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File coexistence\New-RustPackage.ps1              # add -RimeDll <path> without Weasel Lab
-# In a normal (non-administrator) PowerShell; one UAC prompt:
-powershell -NoProfile -ExecutionPolicy Bypass -File installer\Install-WeaselRust.ps1 -PackageRoot .audit\native-package
+py -3 coexistence\build_native_rust.py
+py -3 coexistence\new_rust_package.py              # add --rime-dll <path> without Weasel Lab
+# In a normal (non-administrator) terminal; one UAC prompt:
+py -3 installer\install_weasel_rust.py --package-root .audit\native-package   # add --shared-source <dir> without Weasel Lab
 ```
 
 ### Automatic updates
 
-`installer\enable-auto-update.ps1`, run once in an administrator PowerShell of the signed-in user, keeps the installation on the branch it was run from (or `-Repository`/`-Branch`). It clones into `%LOCALAPPDATA%\WeaselRustLab\auto-update\src`, which only administrators can change because an elevated task runs scripts from it, and registers two tasks. `WeaselRustAutoUpdate` runs one minute after sign-in with highest privileges: it fetches, and when the branch moved it builds, packages and installs with `update-rust-machine.ps1` against the installed files. `WeaselRustRestart` then restarts the server with normal privileges. Results, failures included, arrive as Windows notifications; the log is `auto-update\logs\auto-update.log`. The tray's update entry starts the same task. Anyone who can push to the tracked branch can run code as administrator on this computer. `-Remove` unregisters both tasks.
+`installer\enable_auto_update.py`, run once in an administrator terminal of the signed-in user, keeps the installation on the branch it was run from (or `--repository`/`--branch`). It clones into `%LOCALAPPDATA%\WeaselRustLab\auto-update\src`, which only administrators can change because an elevated task runs scripts from it, and registers two tasks. `WeaselRustAutoUpdate` runs one minute after sign-in with highest privileges: it fetches, and when the branch moved it builds, packages and installs with `update_rust_machine.py` against the installed files. `WeaselRustRestart` then restarts the server with normal privileges. Results, failures included, arrive as Windows notifications; the log is `auto-update\logs\auto-update.log`. The tray's update entry starts the same task. Anyone who can push to the tracked branch can run code as administrator on this computer. `--remove` unregisters both tasks.
 
 Server notifications (redeploy, restart, update, tray errors) are Windows notification banners on the tray icon, never message boxes. Scripts can raise the same banner with `weasel-native-server.exe --notify <text>` or `--notify-error <text>`.
 
-Data is seeded from an installed Weasel Lab (its shared data and learned dictionaries). On a computer without Weasel Lab, pass `-SharedSource <dir with default.yaml and schemas>` and optionally `-UserSource <dir>`. The default keyboard and the existing input methods are not changed; remove the Rust keyboard with `installer\enable-rust-user.ps1 -Action Undo`. The smoke test in `rust/native-server/README.md` passes with CRLF or LF checkouts.
+Data is seeded from an installed Weasel Lab (its shared data and learned dictionaries). On a computer without Weasel Lab, pass `--shared-source <dir with default.yaml and schemas>` to `install_weasel_rust.py` and optionally `--user-source <dir>`. The default keyboard and the existing input methods are not changed; remove the Rust keyboard with `py -3 installer\enable_rust_user.py --action Undo`. The smoke test in `rust/native-server/README.md` passes with CRLF or LF checkouts.
 
 The starting point in this workspace is Weasel Lab `db7724d97f026d267629581ddff9cd3c3b267f08`. The original checkout is separate.
 
@@ -27,11 +27,11 @@ The starting point in this workspace is Weasel Lab `db7724d97f026d267629581ddff9
 
 **小狼毫 Rust** is registered and enabled beside the old Weasel Lab. The existing Windows keyboard order and default were verified unchanged when enabling it. The Rust backend is running and has its own hidden per-user sign-in entry. The current backend-only update is recorded in `.audit/native-settings-reload/install-manifest.json`; the installed TIPs are unchanged from the resident-menu package.
 
-`D:\WeaselRustLabData\backup-maintenance` contains a hash-verified copy of the original shared and user data, made with the original server in maintenance mode. The original server is back in service. Rust uses `D:\WeaselRustLabData\runtime`, a separate copy with the user's installed 洋蔥注音 profile and its learned dictionaries.
+`<old data root>\backup-maintenance` contains a hash-verified copy of the original shared and user data, made with the original server in maintenance mode. The original server is back in service. Rust uses `<old data root>\runtime`, a separate copy with the user's installed 洋蔥注音 profile and its learned dictionaries.
 
 The user confirmed that right-clicking the red Rust notification icon opens **輸入法設定**. The Windows 中／英 button now queues its menu to the running tray, with the existing helper available if the tray is absent. Both native DLLs passed the no-focus menu callback test; Explorer mapped the installed DLL after a shell refresh, and the installed backend owned the tray receiver. Computer Use could not target the Windows taskbar button for a post-switch click. The existing settings dialogs can grow. The reference screenshot specifies composition in the candidate panel above the list. The installed Rust settings have **行內組字（在輸入欄顯示）** turned off and retain the YouTube palette. Notepad++ with the installed x86 DLL showed external composition while the editor stayed at zero characters. The currently running ChatGPT process still mapped the first Rust DLL from `rollback-20261115-163640`; reopen it to load the current DLL.
 
-The original eight user dictionaries were captured in maintenance mode, then combined with the Rust dictionaries using librime restore. The merge verified that both sets of records survived and that stored counts were not reduced. Two records came from the original dictionary alone, and four matched records had higher counts in the original. The pre-merge Rust databases are in `D:\WeaselRustLabData\dict-transfer-20261115-102114\rust-original`. Rust appearance settings were unchanged during the merge.
+The original eight user dictionaries were captured in maintenance mode, then combined with the Rust dictionaries using librime restore. The merge verified that both sets of records survived and that stored counts were not reduced. Two records came from the original dictionary alone, and four matched records had higher counts in the original. The pre-merge Rust databases are in `<old data root>\dict-transfer-20261115-102114\rust-original`. Rust appearance settings were unchanged during the merge.
 
 Saving after both settings dialogs no longer sends full workspace deployment to the input loop. Removing an enabled scheme recompiles only the scheme list and appearance. Adding a scheme prepares a private build in a separate process while the live engine keeps serving keys. Publication waits for open compositions to be committed or cancelled; it preserves each peer's Shift mode and does not replace learned data. Real settings-dialog tests used a 240,000-entry synthetic dictionary to prove typing and commit remained available while compilation ran. The old package failed the in-progress composition check. See `.audit/native-settings-reload/{settings-smoke.log,input-smoke.log,live-receipt.json}`. The dialog's native preview draws both composition positions and updates when the checkbox or palette changes; the installed inline preference remains off.
 
@@ -41,7 +41,7 @@ The tray restart starts a single successor instead of a helper that starts a sec
 
 The two input pipe threads now request Above Normal scheduling without extending the key deadline. The tray/first-key package completed six isolated single-core contention runs (three x64, three x86), including the first Zhuyin key and both Shift transitions. The later settings build also passed the composition preference roundtrip. Full desktop saturation and League have not been tested.
 
-Choose the old Weasel Lab in the keyboard list for immediate fallback. `installer/enable-rust-user.ps1 -Action Undo` in the signed-in user’s Windows PowerShell removes the Rust keyboard entry and its startup command while keeping both sets of files and dictionaries. The Rust source and installer additions are still local to this workspace.
+Choose the old Weasel Lab in the keyboard list for immediate fallback. `py -3 installer/enable_rust_user.py --action Undo` in the signed-in user’s terminal removes the Rust keyboard entry and its startup command while keeping both sets of files and dictionaries. The Rust source and installer additions are still local to this workspace.
 
 ## Current target
 
