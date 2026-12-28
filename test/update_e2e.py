@@ -70,7 +70,8 @@ def main() -> int:
     # Only an administrator can redirect the feed; the test does so to serve its own release.
     win_utils.write_json_atomic(program / "version.json", {"version": old_version, "feed": feed.as_uri()})
 
-    password = "Aa1!" + secrets.token_urlsafe(16)
+    # At most 14 characters: `net user` stops to ask about longer passwords.
+    password = "Aa1!" + secrets.token_urlsafe(7)
     run("net", "user", LAYOUT_USER, password, "/add")
 
     def run_task_as_standard_user() -> None:
