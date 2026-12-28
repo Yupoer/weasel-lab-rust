@@ -30,12 +30,8 @@ def add_missing_files(src: Path, dst: Path) -> None:
 
 
 def should_install_bundled_python(dest: Path, python_runtime: Path | None) -> bool:
-    if python_runtime is None or not (python_runtime / "python.exe").is_file():
-        return False
-    if (dest / "python" / "python.exe").is_file():
-        return True
-    system_py = win_utils.find_system_python((3, 10), exclude_roots=[dest, python_runtime])
-    return system_py is None
+    # Always: the update task runs as SYSTEM, so its Python must be one that users cannot change.
+    return python_runtime is not None and (python_runtime / "python.exe").is_file()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -155,8 +151,12 @@ def _run(args: argparse.Namespace) -> int:
         # The sign-in entry records the Python that runs enable_rust_user.py, and Setup.exe deletes
         # the temporary one running this script.
         python = sys.executable
-        if python_runtime and not (dest / "python" / "python.exe").is_file():
-            python = str(win_utils.find_system_python((3, 10), exclude_roots=[dest, python_runtime]))
+        if python_runtime:
+            installed = dest / "python" / "python.exe"
+            python = str(
+                installed if installed.is_file()
+                else win_utils.find_system_python((3, 10), exclude_roots=[dest, python_runtime])
+            )
         proc = subprocess.run([python, str(enable_script), "--action", "Enable"])
         if proc.returncode != 0:
             raise RuntimeError(f"Enabling user keyboard failed (exit {proc.returncode}).")

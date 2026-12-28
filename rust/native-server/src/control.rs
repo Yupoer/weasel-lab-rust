@@ -190,6 +190,18 @@ pub(crate) fn update_status_path() -> io::Result<std::path::PathBuf> {
     Ok(installed_root()?.with_file_name("update-status"))
 }
 
+/// Runs installer\release_update.py from the program folder with the Python installed beside it.
+pub(crate) fn release_update(action: &str) -> io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    let program = std::env::current_exe()?;
+    std::process::Command::new(program.with_file_name("python").join("python.exe"))
+        .arg("-B")
+        .arg(program.with_file_name("release_update.py"))
+        .arg(action)
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .spawn()
+}
+
 pub(crate) fn info(text: &str) {
     crate::tray::notify(text, false);
 }

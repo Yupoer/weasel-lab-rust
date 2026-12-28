@@ -45,11 +45,24 @@ impl UpdateState {
         Some(local.join(r"WeaselRustLab\update-state.json"))
     }
 
+    /// The newer of what this user's processes recorded and what the elevated update task recorded
+    /// beside the program.
     pub fn read_installed() -> Option<Self> {
-        let path = Self::state_path()?;
+        let user = Self::state_path().and_then(|path| Self::read_from(&path));
+        let machine = program_dir().and_then(|dir| Self::read_from(&dir.join("update-state.json")));
+        Self::newer(user, machine)
+    }
+
+    fn read_from(path: &std::path::Path) -> Option<Self> {
         let raw = std::fs::read_to_string(path).ok()?;
-        let trimmed = raw.trim_start_matches('\u{feff}');
-        serde_json::from_str(trimmed).ok()
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+    }
+
+    fn newer(user: Option<Self>, machine: Option<Self>) -> Option<Self> {
+        match (user, machine) {
+            (Some(user), Some(machine)) if user.updated_at > machine.updated_at => Some(user),
+            (user, machine) => machine.or(user),
+        }
     }
 
     pub fn write_installed(&self) -> std::io::Result<()> {
@@ -87,6 +100,11 @@ impl UpdateState {
         self.phase == "available" && self.behind > 0
     }
 
+    /// Written by installer\release_update.py, which compares release tags instead of commits.
+    pub fn is_release(&self) -> bool {
+        self.branch == "release"
+    }
+
     pub fn branch_label(&self) -> &str {
         if self.branch.is_empty() {
             "main"
@@ -98,10 +116,12 @@ impl UpdateState {
     pub fn menu_item_at(state: Option<&Self>, now_secs: u64) -> (String, &'static str) {
         if let Some(state) = state {
             if state.has_available_update() {
-                return (
-                    format!("更新到最新版本（落後 {} 個版本）(&U)", state.behind),
-                    "--apply-update",
-                );
+                let label = if state.is_release() {
+                    format!("安裝新版本 {}(&U)", state.remote_short)
+                } else {
+                    format!("更新到最新版本（落後 {} 個版本）(&U)", state.behind)
+                };
+                return (label, "--apply-update");
             }
             if state.is_in_progress_at(now_secs) {
                 let pct = state.percent.clamp(0, 99);
@@ -141,6 +161,26 @@ impl UpdateState {
         } else {
             &state.remote_short
         };
+
+        // A finished release update names the installed version; this window may predate it.
+        if state.is_release() && !state.is_in_progress_at(now_secs) {
+            // Setup may have installed that release since the check that recorded it.
+            let available = state.has_available_update() && state.remote_short != fallback_commit;
+            let status_text = if available {
+                format!("有新版本 {remote}（目前 {installed}）")
+            } else if matches!(state.phase.as_str(), "failed" | "updated" | "up_to_date") {
+                state.message.clone()
+            } else {
+                format!("已安裝版本 {fallback_commit}")
+            };
+            return SettingsUpdateView {
+                status_text,
+                progress_percent: None,
+                button_text: if available { "立即安裝" } else { "檢查新版本" },
+                button_enabled: true,
+                button_action: if available { "--apply-update" } else { "--check-update" },
+            };
+        }
 
         if state.is_in_progress_at(now_secs) {
             let pct = state.percent.clamp(0, 99) as u32;
@@ -212,6 +252,28 @@ impl UpdateState {
     }
 }
 
+/// Folder of the running program.
+fn program_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+}
+
+/// The installed release tag, when this installation updates itself from published releases.
+/// `None` for a local build, and on a computer whose updater builds from source.
+pub fn installed_release() -> Option<String> {
+    let source_updater = UpdateState::state_path()?.with_file_name(r"auto-update\config.json");
+    if source_updater.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(program_dir()?.join("version.json")).ok()?;
+    let info: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    info["version"]
+        .as_str()
+        .filter(|version| version.starts_with('v'))
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +325,45 @@ mod tests {
         let (label, arg) = UpdateState::menu_item_at(Some(&done), 1060);
         assert_eq!(label, "檢查更新 (&U)");
         assert_eq!(arg, "--check-update");
+    }
+
+    #[test]
+    fn release_update_offers_install_then_names_the_installed_version() {
+        let mut state = sample("available", 100, 1, 1000);
+        state.branch = "release".into();
+        state.installed_short = "v0.1.9".into();
+        state.remote_short = "v0.1.10".into();
+        let view = UpdateState::settings_view_at(Some(&state), "v0.1.9", 1010);
+        assert_eq!(view.status_text, "有新版本 v0.1.10（目前 v0.1.9）");
+        assert_eq!(view.button_action, "--apply-update");
+
+        // Installed by Setup afterwards: the older "available" record no longer applies.
+        let view = UpdateState::settings_view_at(Some(&state), "v0.1.10", 1010);
+        assert_eq!(view.button_action, "--check-update");
+        assert_eq!(view.status_text, "已安裝版本 v0.1.10");
+
+        state.phase = "updated".into();
+        state.behind = 0;
+        state.message = "已安裝版本 v0.1.10".into();
+        let done = UpdateState::settings_view_at(Some(&state), "v0.1.10", 1010);
+        assert_eq!(done.progress_percent, None);
+        assert_eq!(done.status_text, "已安裝版本 v0.1.10");
+    }
+
+    #[test]
+    fn the_newer_of_user_and_machine_state_wins() {
+        let user = sample("updating", 5, 0, 1000);
+        let machine = sample("updated", 100, 0, 1000);
+        assert_eq!(
+            UpdateState::newer(Some(user.clone()), Some(machine.clone())),
+            Some(machine.clone())
+        );
+        let asked_again = sample("updating", 5, 0, 1001);
+        assert_eq!(
+            UpdateState::newer(Some(asked_again.clone()), Some(machine)),
+            Some(asked_again)
+        );
+        assert_eq!(UpdateState::newer(Some(user.clone()), None), Some(user));
     }
 
     #[test]

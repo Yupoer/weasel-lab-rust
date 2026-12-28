@@ -20,6 +20,8 @@ IMAGES = [
 ]
 
 RUNTIME_SCRIPTS = [
+    "release_update.py",
+    "update_rust_machine.py",
     "win_utils.py",
     "start_rust_server.py",
     "enable_rust_user.py",
@@ -46,6 +48,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release", default=None)
     parser.add_argument("--rime-dll", dest="rime_dll", default=None)
     parser.add_argument("--output", default=None)
+    parser.add_argument("--version", default="dev")
+    parser.add_argument("--feed", default="")
     args = parser.parse_args(argv)
 
     release = Path(args.release) if args.release else ROOT / ".audit" / "native-release"
@@ -65,7 +69,9 @@ def main(argv: list[str] | None = None) -> int:
     for script in RUNTIME_SCRIPTS:
         shutil.copy2(ROOT / "installer" / script, output / script)
 
-    files = IMAGES + ["rime.dll"] + RUNTIME_SCRIPTS
+    win_utils.write_json_atomic(output / "version.json", {"version": args.version, "feed": args.feed})
+
+    files = IMAGES + ["rime.dll", "version.json"] + RUNTIME_SCRIPTS
     manifest = [{"Path": rel, "Hash": win_utils.sha256_file(output / rel)} for rel in files]
     win_utils.write_json_atomic(output / "install-manifest.json", manifest)
 

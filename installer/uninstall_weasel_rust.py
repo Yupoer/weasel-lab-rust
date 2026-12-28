@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         if not win_utils.is_admin():
             raise RuntimeError("The machine step requires Administrator.")
 
-        for name in ("WeaselRustAutoUpdate", "WeaselRustRestart"):
+        for name in ("WeaselRustApplyUpdate", "WeaselRustAutoUpdate", "WeaselRustRestart"):
             win_utils.delete_scheduled_task(name)
 
         if clsid_exists():

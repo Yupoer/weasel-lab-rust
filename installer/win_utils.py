@@ -413,13 +413,16 @@ def build_task_xml(
     *,
     execute: str,
     arguments: str,
-    user_id: str,
+    user_id: str | None = None,
     description: str,
     run_level: str = "LeastPrivilege",
     at_logon_user: str | None = None,
     delay: str | None = None,
     execution_limit: str = "PT1H",
     start_when_available: bool = False,
+    group_id: str | None = None,
+    logon_type: str | None = "InteractiveToken",
+    security_descriptor: str | None = None,
 ) -> str:
     triggers = ""
     if at_logon_user:
@@ -436,17 +439,28 @@ def build_task_xml(
     else:
         triggers = "  <Triggers />\n"
     swa = "true" if start_when_available else "false"
+    if group_id:
+        principal = f"      <GroupId>{xml_escape(group_id)}</GroupId>\n"
+    else:
+        principal = f"      <UserId>{xml_escape(user_id or '')}</UserId>\n"
+        if logon_type:
+            principal += f"      <LogonType>{xml_escape(logon_type)}</LogonType>\n"
+    sddl = (
+        f"    <SecurityDescriptor>{xml_escape(security_descriptor)}</SecurityDescriptor>\n"
+        if security_descriptor
+        else ""
+    )
     return (
         '<?xml version="1.0" encoding="UTF-16"?>\n'
         '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
         "  <RegistrationInfo>\n"
         f"    <Description>{xml_escape(description)}</Description>\n"
+        f"{sddl}"
         "  </RegistrationInfo>\n"
         f"{triggers}"
         "  <Principals>\n"
         '    <Principal id="Author">\n'
-        f"      <UserId>{xml_escape(user_id)}</UserId>\n"
-        "      <LogonType>InteractiveToken</LogonType>\n"
+        f"{principal}"
         f"      <RunLevel>{xml_escape(run_level)}</RunLevel>\n"
         "    </Principal>\n"
         "  </Principals>\n"
@@ -487,13 +501,16 @@ def register_scheduled_task(
     name: str,
     execute: str,
     arguments: str,
-    user_id: str,
+    user_id: str | None = None,
     description: str,
     run_level: str = "LeastPrivilege",
     at_logon_user: str | None = None,
     delay: str | None = None,
     execution_limit: str = "PT1H",
     start_when_available: bool = False,
+    group_id: str | None = None,
+    logon_type: str | None = "InteractiveToken",
+    security_descriptor: str | None = None,
 ) -> None:
     xml_text = build_task_xml(
         execute=execute,
@@ -505,6 +522,9 @@ def register_scheduled_task(
         delay=delay,
         execution_limit=execution_limit,
         start_when_available=start_when_available,
+        group_id=group_id,
+        logon_type=logon_type,
+        security_descriptor=security_descriptor,
     )
     schtasks = windir() / "System32" / "schtasks.exe"
     fd, tmp_name = tempfile.mkstemp(prefix="weasel-task-", suffix=".xml")
