@@ -20,6 +20,40 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 
+const MEDIUM_INTEGRITY: u32 = 0x2000;
+
+/// Returns the installed `weasel-native-server.exe` path only when running inside a normal
+/// Medium-integrity host process from an installed TIP (`...\x64|x86\weasel_rust_tip.dll`).
+/// Never launches from Low/AppContainer (would fail server auth) or High/Elevated (would start
+/// an elevated server that Medium-integrity apps cannot control), nor during suffixed tests.
+pub(crate) fn installed_server_exe_if_medium_integrity() -> Option<PathBuf> {
+    if std::env::var_os("WEASEL_RUST_PIPE_SUFFIX").is_some() {
+        return None;
+    }
+    let client = token(unsafe { GetCurrentProcess() }).ok()?;
+    let mut label = [0usize; 24];
+    information(&client, TokenIntegrityLevel, &mut label).ok()?;
+    let level = unsafe {
+        *GetSidSubAuthority(
+            (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid,
+            0,
+        )
+    };
+    if level != MEDIUM_INTEGRITY {
+        return None;
+    }
+    let tip = own_module()?;
+    let arch = tip.parent()?;
+    if !matches!(
+        arch.file_name().and_then(|name| name.to_str()),
+        Some("x64" | "x86")
+    ) {
+        return None;
+    }
+    let server = arch.parent()?.join("weasel-native-server.exe");
+    server.is_file().then_some(server)
+}
+
 // The pipe name is public. Verify the peer before sending the application name or any keys.
 pub(crate) fn authenticate(pipe: HANDLE) -> io::Result<()> {
     let mut pid = 0;
@@ -44,7 +78,6 @@ pub(crate) fn authenticate(pipe: HANDLE) -> io::Result<()> {
             0,
         )
     };
-    const MEDIUM_INTEGRITY: u32 = 0x2000;
     let same_session = server_session.LowPart == client_session.LowPart
         && server_session.HighPart == client_session.HighPart;
     // An elevated app runs in its own logon session. It may still use the user's server when that
