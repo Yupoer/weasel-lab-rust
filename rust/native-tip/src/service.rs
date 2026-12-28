@@ -1,5 +1,5 @@
 use crate::ModuleRef;
-use crate::candidates::{Panel, Presentation};
+use crate::candidates::{Anchor, Panel, Presentation};
 use crate::edit;
 use crate::key::KeyMessage;
 use crate::mode::ModeIndicator;
@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use weasel_native_client::{Client, RequestError};
 use weasel_native_protocol::{Frame, Request};
-use windows::Win32::Foundation::{E_ABORT, E_FAIL, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_ABORT, E_FAIL, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::TextServices::*;
 use windows::core::{BOOL, Error, GUID, IUnknownImpl, Interface, Ref, Result, implement};
 
@@ -538,14 +538,15 @@ impl Shared {
         self: &Rc<Self>,
         target: &Rc<Target>,
         panel: Panel,
-        anchor: Option<windows::Win32::Foundation::RECT>,
+        anchor: Option<Anchor>,
+        owner: Option<HWND>,
     ) {
         if target.retired.get() {
             return;
         }
         let existing = target.presentation.borrow().clone();
         if let Some(existing) = existing {
-            existing.update(panel, anchor);
+            existing.update(panel, anchor, owner);
             return;
         }
         let manager = self
@@ -559,7 +560,7 @@ impl Shared {
         };
         let revision = target.revision.get();
         let presentation = Rc::new(Presentation::new(
-            self, target, &manager, flags, panel, anchor,
+            self, target, &manager, flags, panel, anchor, owner,
         ));
         if !target.retired.get() && target.revision.get() == revision {
             *target.presentation.borrow_mut() = Some(presentation.clone());
@@ -798,7 +799,7 @@ impl ITfTextLayoutSink_Impl for Tip_Impl {
             return Ok(());
         };
         if code == TF_LC_DESTROY {
-            presentation.anchor(None);
+            presentation.anchor(None, None);
         } else {
             let id = self
                 .shared

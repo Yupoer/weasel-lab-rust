@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <msctf.h>
+#include <textstor.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
 
@@ -501,6 +502,278 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   require(manager->Deactivate(), "Deactivate private TSF thread manager");
 }
 
+enum class PopupLayoutCase {
+  NoLayout,
+  ZeroRect,
+  ZeroHeightPoint,
+  ValidCaret,
+};
+
+class PopupTextStore final : public Microsoft::WRL::RuntimeClass<ClassicCom, ITextStoreACP> {
+  ComPtr<ITextStoreACPSink> sink_;
+  std::wstring text_;
+  LONG sel_start_ = 0;
+  LONG sel_end_ = 0;
+  HWND hwnd_;
+  PopupLayoutCase mode_;
+
+ public:
+  PopupTextStore(HWND hwnd, PopupLayoutCase mode) : hwnd_(hwnd), mode_(mode) {}
+
+  STDMETHODIMP AdviseSink(REFIID riid, IUnknown* punk, DWORD) override {
+    if (riid != IID_ITextStoreACPSink) return E_INVALIDARG;
+    return punk->QueryInterface(IID_PPV_ARGS(&sink_));
+  }
+  STDMETHODIMP UnadviseSink(IUnknown*) override {
+    sink_.Reset();
+    return S_OK;
+  }
+  STDMETHODIMP RequestLock(DWORD flags, HRESULT* hr_session) override {
+    if (!sink_) return E_UNEXPECTED;
+    *hr_session = sink_->OnLockGranted(flags & TS_LF_READWRITE);
+    return S_OK;
+  }
+  STDMETHODIMP GetStatus(TS_STATUS* status) override {
+    status->dwDynamicFlags = 0;
+    status->dwStaticFlags = 0;
+    return S_OK;
+  }
+  STDMETHODIMP QueryInsert(LONG start, LONG end, ULONG, LONG* res_start, LONG* res_end) override {
+    *res_start = start;
+    *res_end = end;
+    return S_OK;
+  }
+  STDMETHODIMP GetSelection(ULONG index, ULONG count, TS_SELECTION_ACP* sel, ULONG* fetched) override {
+    if (index != TF_DEFAULT_SELECTION && index != 0) return TS_E_NOSELECTION;
+    if (count == 0) {
+      *fetched = 0;
+      return S_OK;
+    }
+    sel[0].acpStart = sel_start_;
+    sel[0].acpEnd = sel_end_;
+    sel[0].style.ase = TS_AE_END;
+    sel[0].style.fInterimChar = FALSE;
+    *fetched = 1;
+    return S_OK;
+  }
+  STDMETHODIMP SetSelection(ULONG count, const TS_SELECTION_ACP* sel) override {
+    if (count > 0) {
+      sel_start_ = sel[0].acpStart;
+      sel_end_ = sel[0].acpEnd;
+    }
+    return S_OK;
+  }
+  STDMETHODIMP GetText(LONG start, LONG end, WCHAR* plain, ULONG req, ULONG* plain_ret,
+                       TS_RUNINFO* runs, ULONG run_req, ULONG* run_ret, LONG* next) override {
+    const LONG len = static_cast<LONG>(text_.size());
+    if (end == -1 || end > len) end = len;
+    if (start < 0) start = 0;
+    if (start > end) start = end;
+    ULONG copy = static_cast<ULONG>(end - start);
+    if (req > 0 && copy > req) copy = req;
+    if (plain && copy > 0) std::memcpy(plain, text_.data() + start, copy * sizeof(WCHAR));
+    if (plain_ret) *plain_ret = copy;
+    if (runs && run_req > 0) {
+      runs[0].uCount = copy;
+      runs[0].type = TS_RT_PLAIN;
+      if (run_ret) *run_ret = 1;
+    } else if (run_ret) {
+      *run_ret = 0;
+    }
+    if (next) *next = start + static_cast<LONG>(copy);
+    return S_OK;
+  }
+  STDMETHODIMP SetText(DWORD, LONG start, LONG end, const WCHAR* pch, ULONG cch, TS_TEXTCHANGE* change) override {
+    const LONG len = static_cast<LONG>(text_.size());
+    if (start < 0) start = 0;
+    if (end > len) end = len;
+    text_.replace(static_cast<size_t>(start), static_cast<size_t>(end - start), pch, cch);
+    if (change) {
+      change->acpStart = start;
+      change->acpOldEnd = end;
+      change->acpNewEnd = start + static_cast<LONG>(cch);
+    }
+    return S_OK;
+  }
+  STDMETHODIMP GetFormattedText(LONG, LONG, IDataObject**) override { return E_NOTIMPL; }
+  STDMETHODIMP GetEmbedded(LONG, REFGUID, REFIID, IUnknown**) override { return E_NOTIMPL; }
+  STDMETHODIMP QueryInsertEmbedded(const GUID*, const FORMATETC*, BOOL* pf) override {
+    *pf = FALSE;
+    return S_OK;
+  }
+  STDMETHODIMP InsertEmbedded(DWORD, LONG, LONG, IDataObject*, TS_TEXTCHANGE*) override { return E_NOTIMPL; }
+  STDMETHODIMP RequestSupportedAttrs(DWORD, ULONG, const TS_ATTRID*) override { return S_OK; }
+  STDMETHODIMP RequestAttrsAtPosition(LONG, ULONG, const TS_ATTRID*, DWORD) override { return S_OK; }
+  STDMETHODIMP RequestAttrsTransitioningAtPosition(LONG, ULONG, const TS_ATTRID*, DWORD) override { return S_OK; }
+  STDMETHODIMP FindNextAttrTransition(LONG, LONG, ULONG, const TS_ATTRID*, DWORD, LONG* next, BOOL* found,
+                                      LONG* opt) override {
+    *next = 0;
+    *found = FALSE;
+    *opt = 0;
+    return S_OK;
+  }
+  STDMETHODIMP RetrieveRequestedAttrs(ULONG, TS_ATTRVAL*, ULONG* fetched) override {
+    *fetched = 0;
+    return S_OK;
+  }
+  STDMETHODIMP GetEndACP(LONG* acp) override {
+    *acp = static_cast<LONG>(text_.size());
+    return S_OK;
+  }
+  STDMETHODIMP GetActiveView(TsViewCookie* vc) override {
+    *vc = 1;
+    return S_OK;
+  }
+  STDMETHODIMP GetACPFromPoint(TsViewCookie, const POINT*, DWORD, LONG*) override { return E_NOTIMPL; }
+  STDMETHODIMP GetTextExt(TsViewCookie, LONG, LONG, RECT* prc, BOOL* clipped) override {
+    *clipped = FALSE;
+    switch (mode_) {
+      case PopupLayoutCase::NoLayout:
+        return TS_E_NOLAYOUT;
+      case PopupLayoutCase::ZeroRect:
+        *prc = {0, 0, 0, 0};
+        return S_OK;
+      case PopupLayoutCase::ZeroHeightPoint:
+        *prc = {400, 500, 400, 500};
+        return S_OK;
+      case PopupLayoutCase::ValidCaret:
+        *prc = {400, 500, 402, 524};
+        return S_OK;
+    }
+    return E_FAIL;
+  }
+  STDMETHODIMP GetScreenExt(TsViewCookie, RECT* prc) override {
+    return (hwnd_ && GetWindowRect(hwnd_, prc)) ? S_OK : E_FAIL;
+  }
+  STDMETHODIMP GetWnd(TsViewCookie, HWND* phwnd) override {
+    *phwnd = hwnd_;
+    return S_OK;
+  }
+  STDMETHODIMP InsertTextAtSelection(DWORD flags, const WCHAR* pch, ULONG cch, LONG* start, LONG* end,
+                                     TS_TEXTCHANGE* change) override {
+    if (flags & TF_IAS_QUERYONLY) {
+      if (start) *start = sel_start_;
+      if (end) *end = sel_end_;
+      return S_OK;
+    }
+    const LONG s = sel_start_;
+    const LONG e = sel_end_;
+    text_.replace(static_cast<size_t>(s), static_cast<size_t>(e - s), pch ? pch : L"", cch);
+    sel_start_ = s;
+    sel_end_ = s + static_cast<LONG>(cch);
+    if (start) *start = sel_start_;
+    if (end) *end = sel_end_;
+    if (change) {
+      change->acpStart = s;
+      change->acpOldEnd = e;
+      change->acpNewEnd = sel_end_;
+    }
+    return S_OK;
+  }
+  STDMETHODIMP InsertEmbeddedAtSelection(DWORD, IDataObject*, LONG*, LONG*, TS_TEXTCHANGE*) override {
+    return E_NOTIMPL;
+  }
+};
+
+HWND find_candidate_popup() {
+  HWND found = nullptr;
+  EnumThreadWindows(
+      GetCurrentThreadId(),
+      [](HWND hwnd, LPARAM lparam) -> BOOL {
+        wchar_t title[128]{};
+        GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+        if (std::wstring_view(title) == L"Weasel Rust Candidates") {
+          *reinterpret_cast<HWND*>(lparam) = hwnd;
+          return FALSE;
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&found));
+  return found;
+}
+
+bool is_window_above(HWND upper, HWND lower) {
+  for (HWND current = GetWindow(upper, GW_HWNDNEXT); current != nullptr; current = GetWindow(current, GW_HWNDNEXT)) {
+    if (current == lower) return true;
+  }
+  return false;
+}
+
+void verify_popup_visibility(IClassFactory* factory) {
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = DefWindowProcW;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"WeaselVerifyFullscreenHost";
+  RegisterClassW(&wc);
+  MONITORINFO mi{sizeof(mi)};
+  check(GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi) != FALSE,
+        "Read primary monitor info for popup check");
+  HWND game = CreateWindowExW(
+      WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+      wc.lpszClassName, L"BorderlessFullscreenHost", WS_POPUP | WS_VISIBLE,
+      mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+      mi.rcMonitor.bottom - mi.rcMonitor.top, nullptr, nullptr, wc.hInstance, nullptr);
+  check(game != nullptr, "Create borderless fullscreen host window");
+  SetLayeredWindowAttributes(game, 0, 0, LWA_ALPHA);
+
+  const PopupLayoutCase cases[] = {
+      PopupLayoutCase::NoLayout,
+      PopupLayoutCase::ZeroRect,
+      PopupLayoutCase::ZeroHeightPoint,
+      PopupLayoutCase::ValidCaret,
+  };
+  for (const PopupLayoutCase mode : cases) {
+    ComPtr<ITfTextInputProcessorEx> tip;
+    require(factory->CreateInstance(nullptr, IID_PPV_ARGS(&tip)), "Create Rust TIP for popup check");
+    ComPtr<ITfThreadMgrEx> manager;
+    require(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&manager)),
+            "Create TSF thread manager for popup check");
+    constexpr DWORD flags = TF_TMAE_NOACTIVATETIP | TF_TMAE_NOACTIVATEKEYBOARDLAYOUT;
+    TfClientId client = 0;
+    require(manager->ActivateEx(&client, flags), "Activate TSF thread manager for popup check");
+    ComPtr<ITfDocumentMgr> document;
+    require(manager->CreateDocumentMgr(&document), "Create TSF document manager for popup check");
+    auto store = Make<PopupTextStore>(game, mode);
+    ComPtr<ITfContext> context;
+    TfEditCookie cookie = 0;
+    require(document->CreateContext(client, 0, static_cast<ITextStoreACP*>(store.Get()), &context, &cookie),
+            "Create TSF context for popup check");
+    require(document->Push(context.Get()), "Push TSF context for popup check");
+    require(manager->SetFocus(document.Get()), "Focus TSF document for popup check");
+
+    ComPtr<ITfClientId> clients;
+    require(manager.As(&clients), "Query ITfClientId for popup check");
+    TfClientId tip_id = 0;
+    require(clients->GetClientId(kTipClsid, &tip_id), "Get TIP client ID for popup check");
+    auto* direct = new DirectThreadMgr(manager.Get());
+    ComPtr<ITfThreadMgr> bridge;
+    bridge.Attach(direct);
+    require(tip->ActivateEx(bridge.Get(), tip_id, flags), "Activate Rust TIP for popup check");
+    require(direct->sink->OnSetFocus(TRUE), "Focus Rust TIP for popup check");
+    const Keys keys{direct->sink.Get(), context.Get()};
+    keys.compose();
+
+    HWND popup = find_candidate_popup();
+    check(popup != nullptr && IsWindowVisible(popup),
+          "Candidate popup must appear even without valid GetTextExt caret height");
+    check(GetWindow(popup, GW_OWNER) == game, "Candidate popup must be owned by the active host window");
+    SetWindowPos(game, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    pump_messages();
+    check(is_window_above(popup, game),
+          "Candidate popup must stay above a topmost borderless fullscreen host");
+
+    keys.assert_handled(VK_ESCAPE, 0x01, "Escape must dismiss the candidate popup");
+    require(direct->sink->OnSetFocus(FALSE), "Blur Rust TIP after popup check");
+    require(tip->Deactivate(), "Deactivate Rust TIP after popup check");
+    require(document->Pop(TF_POPF_ALL), "Pop TSF context after popup check");
+    require(manager->Deactivate(), "Deactivate TSF thread manager after popup check");
+  }
+
+  DestroyWindow(game);
+  UnregisterClassW(wc.lpszClassName, wc.hInstance);
+  std::cout << "popup_fallback_and_topmost=verified\n";
+}
+
 void verify_ime(const std::filesystem::path& path, bool inline_preedit) {
   check(path.is_absolute(), "Pass an absolute Rust TIP DLL path");
   const HMODULE module = LoadLibraryExW(path.c_str(), nullptr,
@@ -516,6 +789,7 @@ void verify_ime(const std::filesystem::path& path, bool inline_preedit) {
   require(get_factory(kTipClsid, IID_PPV_ARGS(&factory)), "Get Rust TIP class factory");
   check(can_unload() == S_FALSE, "Holding the Rust TIP factory must block unload");
   verify_document(factory.Get(), inline_preedit);
+  verify_popup_visibility(factory.Get());
   factory.Reset();
 
   const auto deadline = GetTickCount64() + 2000;

@@ -2,11 +2,34 @@ use crate::ModuleRef;
 use crate::service::{Shared, Target};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use weasel_native_client::{fault, trace};
 use weasel_native_protocol::{Composition, Menu, PROFILE_NAME, PanelColors};
-use weasel_native_ui::CandidateWindow;
-use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, E_POINTER, RECT};
+use weasel_native_ui::{CandidateWindow, resolve_owner};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, E_POINTER, HWND, RECT};
 use windows::Win32::UI::TextServices::*;
 use windows::core::{BOOL, BSTR, GUID, Interface, Result, implement};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Anchor {
+    Caret(RECT),
+    Fallback(RECT),
+}
+
+impl Anchor {
+    fn rect(self) -> RECT {
+        match self {
+            Self::Caret(rect) | Self::Fallback(rect) => rect,
+        }
+    }
+}
+
+fn merge_anchor(current: Option<Anchor>, next: Option<Anchor>) -> Option<Anchor> {
+    match (current, next) {
+        (_, Some(caret @ Anchor::Caret(_))) => Some(caret),
+        (Some(caret @ Anchor::Caret(_)), Some(Anchor::Fallback(_))) => Some(caret),
+        (_, other) => other,
+    }
+}
 
 pub(crate) struct Presentation {
     state: Rc<CandidateState>,
@@ -26,7 +49,8 @@ struct CandidateState {
     document: ITfDocumentMgr,
     panel: RefCell<Panel>,
     selection: Cell<Option<usize>>,
-    anchor: Cell<Option<RECT>>,
+    anchor: Cell<Option<Anchor>>,
+    owner: Cell<Option<HWND>>,
     popup: RefCell<Option<Rc<CandidateWindow>>>,
     active: Cell<bool>,
     allowed: Cell<bool>,
@@ -41,7 +65,8 @@ impl Presentation {
         thread: &ITfThreadMgr,
         flags: u32,
         panel: Panel,
-        anchor: Option<RECT>,
+        anchor: Option<Anchor>,
+        owner: Option<HWND>,
     ) -> Self {
         let state = Rc::new(CandidateState {
             service: Rc::downgrade(service),
@@ -50,6 +75,7 @@ impl Presentation {
             panel: RefCell::new(panel),
             selection: Cell::new(None),
             anchor: Cell::new(anchor),
+            owner: Cell::new(owner),
             popup: RefCell::default(),
             active: Cell::new(true),
             allowed: Cell::new(false),
@@ -81,8 +107,13 @@ impl Presentation {
         self.state.refresh_window();
     }
 
-    pub(crate) fn update(&self, panel: Panel, anchor: Option<RECT>) {
-        self.state.anchor.set(anchor);
+    pub(crate) fn update(&self, panel: Panel, anchor: Option<Anchor>, owner: Option<HWND>) {
+        self.state
+            .anchor
+            .set(merge_anchor(self.state.anchor.get(), anchor));
+        if owner.is_some() {
+            self.state.owner.set(owner);
+        }
         let changed = self.state.panel.borrow().menu != panel.menu;
         *self.state.panel.borrow_mut() = panel;
         if changed {
@@ -92,8 +123,13 @@ impl Presentation {
         self.state.refresh_window();
     }
 
-    pub(crate) fn anchor(&self, anchor: Option<RECT>) {
-        self.state.anchor.set(anchor);
+    pub(crate) fn anchor(&self, anchor: Option<Anchor>, owner: Option<HWND>) {
+        self.state
+            .anchor
+            .set(merge_anchor(self.state.anchor.get(), anchor));
+        if owner.is_some() {
+            self.state.owner.set(owner);
+        }
         self.state.refresh_window();
     }
 
@@ -135,25 +171,44 @@ impl CandidateState {
             self.active.get() && self.requested.get() && self.allowed.get() && target_live
         });
         let Some(anchor) = anchor else {
+            if self.active.get() && target_live {
+                trace!(
+                    "candidate popup suppressed: allowed={} requested={} anchor={:?}",
+                    self.allowed.get(),
+                    self.requested.get(),
+                    self.anchor.get()
+                );
+            }
             if let Some(popup) = popup {
                 popup.hide();
             }
             self.shown.set(false);
             return;
         };
-        let popup = match popup {
+        let owner = self.owner.get().and_then(resolve_owner);
+        let reusable = popup
+            .filter(|window| window.is_alive() && !(window.owner().is_none() && owner.is_some()));
+        let popup = match reusable {
             Some(popup) => popup,
             None => {
                 let service = self.service.clone();
                 let target = self.target.clone();
-                let Ok(popup) = CandidateWindow::new(Rc::new(move |index| {
-                    if let (Some(service), Some(target)) = (service.upgrade(), target.upgrade()) {
-                        service.choose(&target, index);
+                let popup = match CandidateWindow::new(
+                    owner,
+                    Rc::new(move |index| {
+                        if let (Some(service), Some(target)) = (service.upgrade(), target.upgrade())
+                        {
+                            service.choose(&target, index);
+                        }
+                    }),
+                ) {
+                    Ok(popup) => Rc::new(popup),
+                    Err(error) => {
+                        fault!("candidate-window", "CandidateWindow::new failed: {error}");
+                        self.shown.set(false);
+                        return;
                     }
-                })) else {
-                    return;
                 };
-                let popup = Rc::new(popup);
                 *self.popup.borrow_mut() = Some(popup.clone());
                 popup
             }
@@ -164,16 +219,16 @@ impl CandidateState {
         {
             menu.highlight = selection;
         }
-        self.shown.set(
-            popup
-                .show(
-                    panel.composition.as_ref(),
-                    panel.menu.as_ref(),
-                    &panel.colors,
-                    anchor,
-                )
-                .is_ok(),
+        let result = popup.show(
+            panel.composition.as_ref(),
+            panel.menu.as_ref(),
+            &panel.colors,
+            anchor.rect(),
         );
+        if let Err(ref error) = result {
+            fault!("candidate-window", "CandidateWindow::show failed: {error}");
+        }
+        self.shown.set(result.is_ok());
     }
 }
 
@@ -295,5 +350,32 @@ impl ITfCandidateListUIElementBehavior_Impl for CandidateElement_Impl {
             service.abort(&target);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn merge_anchor_keeps_caret_across_transient_fallback_and_clears_on_destroy() {
+        let caret = Anchor::Caret(rect(400, 500, 402, 524));
+        let next_caret = Anchor::Caret(rect(420, 500, 422, 524));
+        let fallback = Anchor::Fallback(rect(24, 1056, 24, 1056));
+
+        assert_eq!(merge_anchor(None, Some(fallback)), Some(fallback));
+        assert_eq!(merge_anchor(Some(fallback), Some(caret)), Some(caret));
+        assert_eq!(merge_anchor(Some(caret), Some(fallback)), Some(caret));
+        assert_eq!(merge_anchor(Some(caret), Some(next_caret)), Some(next_caret));
+        assert_eq!(merge_anchor(Some(caret), None), None);
     }
 }
