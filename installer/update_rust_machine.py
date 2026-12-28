@@ -118,7 +118,9 @@ def update_installation(
                 print(output, end="")
                 log_path.write_text(output, encoding="utf-8")
                 if proc.returncode != 0:
-                    raise RuntimeError(f"Rust tray registration returned exit {proc.returncode}.")
+                    # The log is in a folder that is removed afterwards, so the reason travels with the error.
+                    reason = " ".join(output.split())
+                    raise RuntimeError(f"Rust tray registration returned exit {proc.returncode}: {reason}")
             done_line = f"Installed verified update. Previous binaries: {backup}"
             print(done_line)
             with log_path.open("a", encoding="utf-8") as log:
