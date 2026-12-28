@@ -133,7 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     if not win_utils.is_ntfs(root):
         raise RuntimeError("The data drive must use NTFS.")
 
-    if root.exists():
+    # An empty root is what a run that stopped before setting the ACL leaves behind.
+    if root.exists() and (win_utils.is_reparse_point(root) or any(root.iterdir())):
         if (
             not args.retry_incomplete
             or win_utils.is_reparse_point(root)
@@ -143,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         ):
             raise RuntimeError(f"Unexpected existing Rust data root; inspect it before retrying: {root}")
     else:
-        root.mkdir(parents=True)
+        root.mkdir(parents=True, exist_ok=True)
         user_sid = win_utils.current_user_sid()
         win_utils.set_private_acl(
             root,

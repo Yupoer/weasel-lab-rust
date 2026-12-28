@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 import enable_rust_user  # noqa: E402
 import extract_changelog  # noqa: E402
 import install_weasel_rust  # noqa: E402
+import stage_rust_user_data  # noqa: E402
 import update_rust_machine  # noqa: E402
 import win_utils  # noqa: E402
 
@@ -46,6 +48,27 @@ class WinUtilsTests(unittest.TestCase):
         self.assertEqual(root.findtext(".//t:RunLevel", namespaces=ns), "HighestAvailable")
         self.assertEqual(root.findtext(".//t:Delay", namespaces=ns), "PT1M")
         self.assertIn("auto_update.py", root.findtext(".//t:Arguments", namespaces=ns) or "")
+
+
+class FreshComputerTests(unittest.TestCase):
+    def test_data_step_completes_over_the_empty_root_a_failed_run_left(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            shared = base / "shared"
+            shared.mkdir()
+            (shared / "default.yaml").write_text("config_version: '1.0'\n", encoding="utf-8")
+            root = base / "Local" / "WeaselRustLab"
+            root.mkdir(parents=True)
+            with (
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(base / "Local")}),
+                # Hosted CI runners are not an interactive session.
+                mock.patch.object(win_utils, "ensure_interactive_user", return_value=("PC\\User", 1)),
+            ):
+                self.assertEqual(stage_rust_user_data.main(["--shared-source", str(shared)]), 0)
+            self.assertTrue((root / "runtime" / "shared" / "default.yaml").is_file())
+
+    def test_current_user_sid_returns_a_sid(self) -> None:
+        self.assertRegex(win_utils.current_user_sid(), r"^S-1-\d+(-\d+)+$")
 
 
 class UpdateMachineTests(unittest.TestCase):
@@ -95,6 +118,24 @@ class InstallHelperTests(unittest.TestCase):
                 self.assertTrue(install_weasel_rust.should_install_bundled_python(dest, bundled))
             with mock.patch.object(win_utils, "find_system_python", return_value=Path(r"C:\Python313\python.exe")):
                 self.assertFalse(install_weasel_rust.should_install_bundled_python(dest, bundled))
+
+    def test_user_step_records_a_python_that_outlives_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            system_py = Path(r"C:\Python313\python.exe")
+            with (
+                mock.patch.object(win_utils, "is_admin", return_value=False),
+                mock.patch.object(win_utils, "program_dir", return_value=base / "Program"),
+                mock.patch.object(win_utils, "list_processes", return_value=[]),
+                mock.patch.object(win_utils, "find_system_python", return_value=system_py),
+                mock.patch.object(install_weasel_rust.subprocess, "run") as run,
+            ):
+                run.return_value.returncode = 0
+                code = install_weasel_rust.main(
+                    ["--package-root", str(base), "--python-runtime", str(base / "setup-python"), "--step", "User"]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual({call.args[0][0] for call in run.call_args_list}, {str(system_py)})
 
     def test_confirm_originals_ignores_only_weasel_rust_tip(self) -> None:
         before = {"Default": "0409:00000409", "Languages": [{"Tag": "zh-Hant-TW", "Tips": ["0404:old"]}]}

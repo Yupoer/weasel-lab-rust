@@ -49,8 +49,9 @@ def main(argv: list[str] | None = None) -> int:
 
     auto_root = win_utils.user_data_root() / "auto-update"
     source = auto_root / "src"
-    if not auto_root.exists():
-        auto_root.mkdir(parents=True)
+    # An elevated task runs scripts from here, so an empty folder left by a failed run still needs the ACL.
+    if not auto_root.exists() or not any(auto_root.iterdir()):
+        auto_root.mkdir(parents=True, exist_ok=True)
         user_sid = win_utils.current_user_sid()
         win_utils.set_private_acl(
             auto_root,

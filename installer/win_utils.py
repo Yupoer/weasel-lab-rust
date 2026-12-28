@@ -121,6 +121,10 @@ def current_user_sid() -> str:
     class TOKEN_USER(ctypes.Structure):
         _fields_ = [("User", SID_AND_ATTRIBUTES)]
 
+    # Without these declarations ctypes passes the pseudo handle and the SID pointer as 32-bit ints.
+    kernel32.GetCurrentProcess.restype = wt.HANDLE
+    advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.LPWSTR)]
     token = wt.HANDLE()
     if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
         raise ctypes.WinError()

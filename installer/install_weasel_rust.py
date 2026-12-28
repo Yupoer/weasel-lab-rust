@@ -152,11 +152,16 @@ def _run(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"Restarting the Rust server failed (exit {proc.returncode}).")
 
         enable_script = HERE / "enable_rust_user.py"
-        proc = subprocess.run([sys.executable, str(enable_script), "--action", "Enable"])
+        # The sign-in entry records the Python that runs enable_rust_user.py, and Setup.exe deletes
+        # the temporary one running this script.
+        python = sys.executable
+        if python_runtime and not (dest / "python" / "python.exe").is_file():
+            python = str(win_utils.find_system_python((3, 10), exclude_roots=[dest, python_runtime]))
+        proc = subprocess.run([python, str(enable_script), "--action", "Enable"])
         if proc.returncode != 0:
             raise RuntimeError(f"Enabling user keyboard failed (exit {proc.returncode}).")
         if not args.no_startup:
-            proc = subprocess.run([sys.executable, str(enable_script), "--action", "Persist"])
+            proc = subprocess.run([python, str(enable_script), "--action", "Persist"])
             if proc.returncode != 0:
                 raise RuntimeError(f"Persisting startup failed (exit {proc.returncode}).")
         print("Done. Press Win+Space and choose the Weasel Rust keyboard.")
