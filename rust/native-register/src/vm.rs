@@ -87,13 +87,17 @@ pub(crate) fn change(action: Action) -> Result<(), Box<dyn std::error::Error>> {
 
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _apartment = Apartment;
-    let profiles: ITfInputProcessorProfileMgr =
-        unsafe { CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)? };
-    let categories: ITfCategoryMgr =
-        unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)? };
+    let categories: ITfCategoryMgr = unsafe {
+        CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| format!("CoCreateInstance (CategoryMgr): {error}"))?
+    };
 
     match action {
         Action::Register => {
+            let profiles: ITfInputProcessorProfileMgr = unsafe {
+                CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|error| format!("CoCreateInstance (InputProcessorProfiles): {error}"))?
+            };
             for (dll, view) in package.dlls.iter().zip(VIEWS) {
                 let (key, disposition) =
                     machine.create_subkey_with_flags(&class, KEY_WRITE | view)?;
@@ -136,6 +140,10 @@ pub(crate) fn change(action: Action) -> Result<(), Box<dyn std::error::Error>> {
             println!("Registered {PROFILE_NAME} without enabling it.");
         }
         Action::Unregister => {
+            let profiles: ITfInputProcessorProfileMgr = unsafe {
+                CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|error| format!("CoCreateInstance (InputProcessorProfiles): {error}"))?
+            };
             let legacy_profiles: ITfInputProcessorProfiles = profiles.cast()?;
             if unsafe { legacy_profiles.IsEnabledLanguageProfile(&CLSID, LANGID, &PROFILE)? }
                 .as_bool()
@@ -167,32 +175,48 @@ pub(crate) fn change(action: Action) -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("Unregistered {PROFILE_NAME}. Package files and Rime data remain in place.");
         }
-        Action::SetTraySupport(enabled) => {
+        Action::SetTraySupport(true) => {
+            // Confirm the machine TIP key exists without querying per-user TSF profiles, which
+            // fails with E_FAIL when the silent updater runs as SYSTEM in Session 0.
+            machine.open_subkey_with_flags(
+                format!(r"SOFTWARE\Microsoft\CTF\TIP\{{{CLSID:?}}}"),
+                KEY_READ | KEY_WOW64_64KEY,
+            )?;
+            unsafe {
+                // Every update re-registers all categories, so ones added since the
+                // install reach existing machines too.
+                for (name, category) in CATEGORIES {
+                    categories
+                        .RegisterCategory(&CLSID, &category, &CLSID)
+                        .map_err(|error| format!("RegisterCategory ({name}): {error}"))?;
+                }
+            }
+            println!("System Tray support for {PROFILE_NAME}: true");
+        }
+        Action::SetTraySupport(false) => {
+            let profiles: ITfInputProcessorProfileMgr = unsafe {
+                CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|error| format!("CoCreateInstance (InputProcessorProfiles): {error}"))?
+            };
             let mut profile = TF_INPUTPROCESSORPROFILE::default();
             unsafe {
-                profiles.GetProfile(
-                    TF_PROFILETYPE_INPUTPROCESSOR,
-                    LANGID,
-                    &CLSID,
-                    &PROFILE,
-                    HKL::default(),
-                    &mut profile,
-                )?;
+                profiles
+                    .GetProfile(
+                        TF_PROFILETYPE_INPUTPROCESSOR,
+                        LANGID,
+                        &CLSID,
+                        &PROFILE,
+                        HKL::default(),
+                        &mut profile,
+                    )
+                    .map_err(|error| format!("GetProfile: {error}"))?;
                 let already_enabled = profile.dwCaps & TF_IPP_CAPS_SYSTRAYSUPPORT != 0;
                 let category = &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT;
-                if enabled {
-                    // Every update re-registers all categories, so ones added since the
-                    // install reach existing machines too.
-                    for (name, category) in CATEGORIES {
-                        categories
-                            .RegisterCategory(&CLSID, &category, &CLSID)
-                            .map_err(|error| format!("RegisterCategory ({name}): {error}"))?;
-                    }
-                } else if already_enabled {
+                if already_enabled {
                     categories.UnregisterCategory(&CLSID, category, &CLSID)?;
                 }
             }
-            println!("System Tray support for {PROFILE_NAME}: {enabled}");
+            println!("System Tray support for {PROFILE_NAME}: false");
         }
     }
     Ok(())
