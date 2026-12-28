@@ -716,12 +716,15 @@ unsafe extern "system" fn maintenance_proc(
             };
             unsafe { CheckDlgButton(hwnd, AUTO_UPDATE, checked) };
             let release = weasel_native_protocol::update::installed_release();
-            let version = wide(&format!(
-                "版本 {}（{}）",
-                release.as_deref().unwrap_or(env!("CARGO_PKG_VERSION")),
-                env!("WEASEL_BUILD_COMMIT")
-            ));
-            unsafe { SetDlgItemTextW(hwnd, 2315, version.as_ptr()) };
+            // A release install names its tag in show_update_status instead.
+            if release.is_none() {
+                let version = wide(&format!(
+                    "版本 {}（{}）",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("WEASEL_BUILD_COMMIT")
+                ));
+                unsafe { SetDlgItemTextW(hwnd, 2315, version.as_ptr()) };
+            }
             if release.is_some() {
                 show_update_hour(hwnd);
                 // So a release published since the last daily check is offered now.
@@ -973,6 +976,11 @@ fn show_update_status(hwnd: HWND) {
     let button_label = wide(view.button_text);
     let bar = unsafe { GetDlgItem(hwnd, UPDATE_PROGRESS) };
     let button = unsafe { GetDlgItem(hwnd, UPDATE_BUTTON) };
+    // Read every time: this window stays open while an update restarts only the server.
+    if let Some(release) = weasel_native_protocol::update::installed_release() {
+        let version = wide(&format!("版本 {release}"));
+        unsafe { SetDlgItemTextW(hwnd, 2315, version.as_ptr()) };
+    }
     unsafe {
         SetDlgItemTextW(hwnd, UPDATE_TEXT, message.as_ptr());
         SetDlgItemTextW(hwnd, UPDATE_BUTTON, button_label.as_ptr());
