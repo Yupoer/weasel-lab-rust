@@ -1,7 +1,6 @@
 # 小狼毫 Lab（Weasel Lab）
 
 小狼毫的 Rust 重寫版：Windows 文字服務（TSF）、背景服務與設定視窗都是 Rust，輸入引擎沿用 librime 1.17.0（C++，以 `rime.dll` 載入）。可與原版小狼毫並存。上游的 C++ 前端已從本 repo 移除，需要時可從 git 歷史找回。
-**私人 repo，請勿公開。**
 
 ## Rust 版 Release（其他電腦安裝）
 
@@ -11,7 +10,7 @@
 git tag v0.1.1; git push origin v0.1.1   # 發布新版
 ```
 
-安裝（Windows 10 1709+／11 x64，需已加入「中文（台灣）」語言）：從 Release 下載 `setup.exe`，直接雙擊，約一到兩分鐘，中途會跳一次 Windows 權限確認，並有安裝位置頁（固定在 Program Files，不可更改）與進度條。完成後 Win+Space 選「小狼毫 Rust」即可使用，不必登出。已經安裝過再執行一次是更新兼修復：程式檔不同才會要求權限，缺少的輸入法項目、開機啟動與服務會補回，使用者資料（`runtime\user`）不會被覆蓋，共用資料只補上不存在的檔案。台灣語言模型（約 444 MB，`model-weasel-tw-1` Release，SHA256 固定）不包在安裝檔內，安裝時才下載；下載失敗可選擇不裝語言模型繼續。librime 與標準方案取自 `v0.17.4-lab1` Release，個人方案與學習記錄不含在內。安裝檔由 Inno Setup 打包，內部呼叫 `installer\install_weasel_rust.py` 分步驟執行，使用者不需要碰腳本。
+安裝（Windows 10 1709+／11 x64，需已加入「中文（台灣）」語言）：從 Release 下載 `setup.exe`，直接雙擊，約一到兩分鐘，中途會跳一次 Windows 權限確認，並有安裝位置頁（固定在 Program Files，不可更改）與進度條。完成後 Win+Space 選「小狼毫 Rust」即可使用，不必登出。已經安裝過再執行一次是更新兼修復：程式檔不同才會要求權限，缺少的輸入法項目、開機啟動與服務會補回，使用者資料（`runtime\user`）不會被覆蓋，共用資料只補上不存在的檔案。台灣語言模型（約 444 MB，`model-weasel-tw-1` Release，SHA256 固定）不包在安裝檔內，安裝時才下載；下載失敗可選擇不裝語言模型繼續。librime 與標準方案取自 `librime-1.17.0-lab2` Release，個人方案與學習記錄不含在內。安裝檔由 Inno Setup 打包，內部呼叫 `installer\install_weasel_rust.py` 分步驟執行，使用者不需要碰腳本。
 
 自動更新（發布版，需 Windows 10 1803+ 內建的 `curl.exe`）：安裝後不需要 git 或編譯工具。輸入法服務每天在指定時間（預設 12:00，設定視窗「維護」頁可改時間或關閉）查詢最新 Release，有新版就由安裝時建立的 SYSTEM 排程下載、核對 SHA256 並安裝，不跳 Windows 權限確認；當時沒開機或未登入，下次服務啟動後補做。設定視窗開啟時若版本落後會跳出提示，可一鍵安裝。更新來源必須能匿名下載；SHA256 只驗證檔案完整，不驗證發布者，能發布 Release 的人就能在每台安裝的電腦上以系統權限執行程式。librime 與語言模型這類非程式 Release 要用 `--latest=false` 發布。
 
