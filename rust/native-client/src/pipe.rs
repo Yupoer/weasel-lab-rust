@@ -5,8 +5,8 @@ use std::time::Instant;
 use weasel_native_protocol::{MAX_MESSAGE, Reply, decode_reply};
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_PIPE, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_NOT_CONNECTED, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    INVALID_HANDLE_VALUE,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION,
@@ -39,6 +39,14 @@ pub(crate) fn is_disconnected(error: &io::Error) -> bool {
         error.raw_os_error().map(|code| code as u32),
         Some(ERROR_BAD_PIPE | ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
     )
+}
+
+pub(crate) fn is_timeout(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+        || matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_TIMEOUT | ERROR_SEM_TIMEOUT)
+        )
 }
 
 fn remaining(deadline: Instant) -> u32 {

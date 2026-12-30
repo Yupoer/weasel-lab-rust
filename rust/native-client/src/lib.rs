@@ -340,17 +340,22 @@ impl Worker {
         loop {
             match Pipe::open(&self.name, deadline) {
                 Ok(pipe) => return Some(pipe),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if !launched {
-                        launched = maybe_start_installed_server();
+                Err(error) => {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        if !launched {
+                            launched = maybe_start_installed_server();
+                        }
+                        if launched {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if !remaining.is_zero() {
+                                std::thread::sleep(remaining.min(Duration::from_millis(40)));
+                                if Instant::now() < deadline {
+                                    continue;
+                                }
+                            }
+                        }
                     }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if launched && !remaining.is_zero() {
-                        std::thread::sleep(remaining.min(Duration::from_millis(40)));
-                        continue;
-                    }
-                    let boot_warm = via == "warm" && unsafe { GetTickCount64() } < BOOT_WARM_GRACE_MS;
-                    if boot_warm {
+                    if should_suppress_boot_warm(via, unsafe { GetTickCount64() }, &error) {
                         trace!(
                             "server pipe not ready yet during boot warm (elapsed={}ms): {error}",
                             started.elapsed().as_millis()
@@ -362,14 +367,6 @@ impl Worker {
                             started.elapsed().as_millis()
                         );
                     }
-                    return None;
-                }
-                Err(error) => {
-                    fault!(
-                        "pipe-open",
-                        "failed to open server pipe (via={via}, elapsed={}ms): {error}",
-                        started.elapsed().as_millis()
-                    );
                     return None;
                 }
             }
@@ -420,7 +417,15 @@ impl Worker {
                     .is_ok()
             }) {
                 Ok(Some(Reply::Input(result))) => return Ok(result),
-                Ok(None) => return Err(RequestError::Unsent),
+                Ok(None) => {
+                    if phase.load(Ordering::Acquire) != CANCELLED {
+                        fault!(
+                            "ipc-deadline-unsent",
+                            "request expired before pipe submit; key bypassed to app"
+                        );
+                    }
+                    return Err(RequestError::Unsent);
+                }
                 Ok(Some(Reply::Error(message))) => {
                     fault!("server-rejected", "server rejected request: {message}");
                     self.pipe = None;
@@ -460,6 +465,12 @@ impl Worker {
         }
         Err(RequestError::Unsent)
     }
+}
+
+fn should_suppress_boot_warm(via: &str, tick_ms: u64, error: &io::Error) -> bool {
+    via == "warm"
+        && tick_ms < BOOT_WARM_GRACE_MS
+        && (error.kind() == io::ErrorKind::NotFound || pipe::is_timeout(error))
 }
 
 /// Ensures the installed server is starting when a Medium-integrity host cannot find the pipe.

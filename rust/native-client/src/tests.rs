@@ -348,3 +348,41 @@ fn call_reconnects_transparently_after_server_restart() {
     drop(client);
     peer.join().unwrap();
 }
+
+#[test]
+fn boot_warm_suppresses_not_found_and_timeout_only_during_grace_window() {
+    use windows_sys::Win32::Foundation::{ERROR_SEM_TIMEOUT, ERROR_TIMEOUT};
+
+    let not_found = io::Error::from(io::ErrorKind::NotFound);
+    let os_timeout = io::Error::from_raw_os_error(ERROR_TIMEOUT as i32);
+    let sem_timeout = io::Error::from_raw_os_error(ERROR_SEM_TIMEOUT as i32);
+    let timed_out = io::Error::from(io::ErrorKind::TimedOut);
+    let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+
+    assert!(should_suppress_boot_warm("warm", 36_203, &not_found));
+    assert!(should_suppress_boot_warm("warm", 36_203, &os_timeout));
+    assert!(should_suppress_boot_warm("warm", 36_203, &sem_timeout));
+    assert!(should_suppress_boot_warm("warm", 36_203, &timed_out));
+
+    // Real permission errors must still be logged during boot warm.
+    assert!(!should_suppress_boot_warm("warm", 36_203, &denied));
+    // After the boot grace window, timeouts and NotFound must be logged.
+    assert!(!should_suppress_boot_warm(
+        "warm",
+        BOOT_WARM_GRACE_MS,
+        &not_found
+    ));
+    assert!(!should_suppress_boot_warm(
+        "warm",
+        BOOT_WARM_GRACE_MS,
+        &os_timeout
+    ));
+    // Keystroke calls must never be suppressed even during boot.
+    assert!(!should_suppress_boot_warm("call", 36_203, &not_found));
+    assert!(!should_suppress_boot_warm("call", 36_203, &os_timeout));
+    assert!(!should_suppress_boot_warm(
+        "call-reconnect",
+        36_203,
+        &os_timeout
+    ));
+}

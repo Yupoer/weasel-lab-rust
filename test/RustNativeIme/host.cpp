@@ -495,6 +495,37 @@ void verify_document(IClassFactory* factory, bool inline_preedit) {
   keys.assert_handled(VK_ESCAPE, 0x01, "Escape must cancel the composition typed after the missed refocus");
   std::cout << "missed_refocus_recovered=verified\n";
 
+  // Alt+Tab or Win+D out of a fullscreen game can leave stale modifier bits set in the browser
+  // thread's GetKeyboardState after the physical keys are up. Mandarin composition must still run.
+  {
+    BYTE saved_keyboard[256]{};
+    check(GetKeyboardState(saved_keyboard) != FALSE, "Save keyboard state before stale-modifier check");
+    require(direct->sink->OnSetFocus(FALSE), "Blur before simulated fullscreen return");
+    require(direct->sink->OnSetFocus(TRUE), "Refocus on simulated fullscreen return");
+    BYTE stale_keyboard[256]{};
+    std::memcpy(stale_keyboard, saved_keyboard, sizeof(stale_keyboard));
+    stale_keyboard[VK_MENU] = 0x80;
+    stale_keyboard[VK_LMENU] = 0x80;
+    stale_keyboard[VK_LWIN] = 0x80;
+    stale_keyboard[VK_CONTROL] = 0x80;
+    stale_keyboard[VK_SHIFT] = 0x80;
+    check(SetKeyboardState(stale_keyboard) != FALSE, "Inject stale modifiers into thread keyboard state");
+    try {
+      keys.compose();
+      check(observer->element.has_value(),
+            "Stale modifiers after fullscreen switch must not bypass Mandarin");
+      auto stale_list = candidate_list();
+      check(candidate_count(stale_list.Get()) == 2,
+            "Stale modifiers must still produce Mandarin candidates");
+      keys.assert_handled(VK_ESCAPE, 0x01, "Escape must cancel composition after stale modifiers");
+    } catch (...) {
+      SetKeyboardState(saved_keyboard);
+      throw;
+    }
+    check(SetKeyboardState(saved_keyboard) != FALSE, "Restore keyboard state after stale-modifier check");
+    std::cout << "stale_fullscreen_modifiers_stripped=verified\n";
+  }
+
   require(direct->sink->OnSetFocus(FALSE), "Notify Rust TIP of document blur");
   require(tip->Deactivate(), "Deactivate Rust TIP");
   require(source->UnadviseSink(ui_cookie), "Unadvise candidate observer");
