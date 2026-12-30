@@ -720,7 +720,7 @@ unsafe extern "system" fn maintenance_proc(
             if release.is_none() {
                 let version = wide(&format!(
                     "版本 {}（{}）",
-                    env!("CARGO_PKG_VERSION"),
+                    env!("WEASEL_BUILD_VERSION"),
                     env!("WEASEL_BUILD_COMMIT")
                 ));
                 unsafe { SetDlgItemTextW(hwnd, 2315, version.as_ptr()) };

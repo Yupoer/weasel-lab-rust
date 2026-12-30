@@ -263,7 +263,7 @@ class Updater:
         retry_sleep = 5 if manual else 30
         for attempt in range(1, max_attempts + 1):
             try:
-                self.invoke_step("git fetch", [git, "-C", str(source), "fetch", "--quiet", "origin", branch], env=env)
+                self.invoke_step("git fetch", [git, "-C", str(source), "fetch", "--quiet", "--tags", "origin", branch], env=env)
                 fetched = True
                 break
             except Exception as error:

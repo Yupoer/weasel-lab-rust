@@ -1,16 +1,24 @@
 use std::{env, path::PathBuf};
 
 fn main() {
-    // The settings 維護 page shows which commit this build came from.
-    let commit = std::process::Command::new("git")
-        .args(["rev-parse", "--short=7", "HEAD"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_else(|| "unknown".into());
+    // The settings 維護 page shows the latest v* release tag and commit this build came from.
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let commit = git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let version = git(&["describe", "--tags", "--abbrev=0", "--match", "v*"])
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
     println!("cargo:rustc-env=WEASEL_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=WEASEL_BUILD_VERSION={version}");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/refs/tags");
+    println!("cargo:rerun-if-changed=../../.git/packed-refs");
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
