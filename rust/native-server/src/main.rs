@@ -22,6 +22,8 @@ mod settings;
 mod staged_settings;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod zhuyin_direct;
 
 /// Scheduled task registered by installer\enable_auto_update.py.
 #[cfg(windows)]
@@ -216,6 +218,7 @@ impl MenuAction {
                 control::open(logs.as_os_str())
             }
             Self::Redeploy => control::deploying(|| {
+                let _ = zhuyin_direct::ensure_installed(&config.shared, &config.user);
                 let build_dir = config.user.join("build");
                 let has_build = build_dir.join("default.yaml").is_file();
                 let changes = has_build

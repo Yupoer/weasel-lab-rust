@@ -294,6 +294,13 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
     if weasel_native_protocol::update::installed_release().is_some() {
         crate::schedule::start()?;
     }
+    let zhuyin_updated = match crate::zhuyin_direct::ensure_installed(&config.shared, &config.user) {
+        Ok(updated) => updated,
+        Err(error) => {
+            log!(stderr, "Could not install direct Bopomofo filter: {error}");
+            false
+        }
+    };
     if matches!(config.mode, DataMode::Deploy) {
         stabilize_shared_config_times(&config.shared)?;
     }
@@ -376,7 +383,12 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             _ => None,
         };
         if changes.as_ref().is_some_and(Changes::is_empty) {
+            let count = sessions.len();
             reset_peer_sessions(sessions);
+            log!(
+                stdout,
+                "Redeployed (no source changes; reset {count} peer sessions)"
+            );
             return Ok(());
         }
         // The resident session holds the compiled schemas and the files a deploy rewrites.
@@ -446,6 +458,17 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             Rebuild::Always,
         );
         health.record("輸入法啟動時沒有載入輸入方案", result);
+    } else if zhuyin_updated && matches!(config.mode, DataMode::AlreadyDeployed) {
+        crate::tray::deploy_status(weasel_native_protocol::menu::DEPLOY_RUNNING);
+        let result = redeploy(
+            &mut sessions,
+            &mut resident,
+            &mut frontend,
+            &mut colors,
+            &mut deployed_at,
+            Rebuild::IfChanged,
+        );
+        health.record("啟用預覽注音文候選", result);
     }
     for event in rx {
         match event {
@@ -618,9 +641,10 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                             )
                         },
                     );
+                    let mods = key.map_or(0, |(_, m)| m);
                     log!(
                         stderr,
-                        "Unhandled letter in Chinese mode for {app:?} (schema={schema:?}, reply_err={reply_is_err})"
+                        "Unhandled letter in Chinese mode for {app:?} (schema={schema:?}, modifiers={mods:#x}, reply_err={reply_is_err})"
                     );
                 }
                 // A mode or schema switch the user did not mean shows up as "only English".
