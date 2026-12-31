@@ -253,16 +253,8 @@ impl KeyMessage {
         }
     }
 
-    pub(crate) fn vkey(self) -> u32 {
-        self.vkey
-    }
-
     pub(crate) fn is_release(self) -> bool {
         self.release
-    }
-
-    pub(crate) fn is_repeat(self) -> bool {
-        !self.release && (self.data & KF_REPEAT) != 0
     }
 
     pub(crate) fn modifier_bit(self) -> Option<ModifierMask> {
@@ -275,11 +267,11 @@ impl KeyMessage {
         }
     }
 
-    /// True on a key-down for a plain Latin letter (A-Z) without active Ctrl/Alt/Win modifiers,
-    /// used for privacy-safe fault logging so shortcuts like Ctrl+C are not treated as text.
+    /// True on a key-down for a plain lowercase Latin letter (A-Z) without Shift/Ctrl/Alt/Win,
+    /// used for privacy-safe fault logging so shortcuts and Shift+letter are not treated as plain text.
     pub(crate) fn is_letter_down(self, observed: ModifierMask) -> bool {
         let mut state = [0u8; 256];
-        let (ctrl, alt, win) = if unsafe { GetKeyboardState(&mut state) }.is_ok() {
+        let (shift, ctrl, alt, win) = if unsafe { GetKeyboardState(&mut state) }.is_ok() {
             let mods = reconcile_modifiers(
                 0,
                 self.release,
@@ -288,16 +280,17 @@ impl KeyMessage {
                 async_modifiers(),
                 observed,
             );
-            (mods.control, mods.alt, mods.super_key)
+            (mods.shift, mods.control, mods.alt, mods.super_key)
         } else {
             let live = async_modifiers();
             (
+                live.contains(ModifierMask::SHIFT),
                 live.contains(ModifierMask::CONTROL),
                 live.contains(ModifierMask::ALT),
                 live.contains(ModifierMask::SUPER),
             )
         };
-        is_plain_letter_vkey(self.vkey, self.release, ctrl, alt, win)
+        is_plain_letter_vkey(self.vkey, self.release, shift, ctrl, alt, win)
     }
 
     /// Coarse key category for diagnostics without recording typed text.
@@ -425,8 +418,15 @@ impl KeyMessage {
     }
 }
 
-fn is_plain_letter_vkey(vkey: u32, release: bool, ctrl: bool, alt: bool, win: bool) -> bool {
-    !release && !ctrl && !alt && !win && (0x41..=0x5a).contains(&vkey)
+fn is_plain_letter_vkey(
+    vkey: u32,
+    release: bool,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    win: bool,
+) -> bool {
+    !release && !shift && !ctrl && !alt && !win && (0x41..=0x5a).contains(&vkey)
 }
 
 #[cfg(test)]
@@ -443,13 +443,14 @@ mod tests {
 
     #[test]
     fn plain_letter_excludes_releases_and_shortcut_modifiers() {
-        assert!(is_plain_letter_vkey(0x41, false, false, false, false));
-        assert!(is_plain_letter_vkey(0x5a, false, false, false, false));
-        assert!(!is_plain_letter_vkey(0x41, true, false, false, false));
-        assert!(!is_plain_letter_vkey(0x43, false, true, false, false)); // Ctrl+C
-        assert!(!is_plain_letter_vkey(0x44, false, false, true, false)); // Alt+D
-        assert!(!is_plain_letter_vkey(0x45, false, false, false, true)); // Win+E
-        assert!(!is_plain_letter_vkey(0x20, false, false, false, false));
+        assert!(is_plain_letter_vkey(0x41, false, false, false, false, false));
+        assert!(is_plain_letter_vkey(0x5a, false, false, false, false, false));
+        assert!(!is_plain_letter_vkey(0x41, true, false, false, false, false));
+        assert!(!is_plain_letter_vkey(0x41, false, true, false, false, false)); // Shift+A
+        assert!(!is_plain_letter_vkey(0x43, false, false, true, false, false)); // Ctrl+C
+        assert!(!is_plain_letter_vkey(0x44, false, false, false, true, false)); // Alt+D
+        assert!(!is_plain_letter_vkey(0x45, false, false, false, false, true)); // Win+E
+        assert!(!is_plain_letter_vkey(0x20, false, false, false, false, false));
     }
 
     #[test]

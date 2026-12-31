@@ -52,43 +52,6 @@ struct Activation {
     client: Client,
     indicator: Option<Rc<ModeIndicator>>,
     observed_modifiers: ObservedModifiers,
-    non_editable_burst: NonEditableBurst,
-}
-
-#[derive(Default)]
-struct NonEditableBurst {
-    window_start_ms: u64,
-    count: u8,
-    distinct_mask: u32,
-}
-
-impl NonEditableBurst {
-    const WINDOW_MS: u64 = 2_000;
-    const THRESHOLD: u8 = 4;
-
-    fn reset(&mut self) {
-        self.window_start_ms = 0;
-        self.count = 0;
-        self.distinct_mask = 0;
-    }
-
-    fn record(&mut self, now_ms: u64, vkey: u32, is_repeat: bool) -> bool {
-        if is_repeat || !(0x41..=0x5a).contains(&vkey) {
-            return false;
-        }
-        if self.count == 0 || now_ms.saturating_sub(self.window_start_ms) > Self::WINDOW_MS {
-            self.window_start_ms = now_ms;
-            self.count = 0;
-            self.distinct_mask = 0;
-        }
-        self.count = self.count.saturating_add(1);
-        self.distinct_mask |= 1u32 << (vkey - 0x41);
-        if self.count >= Self::THRESHOLD && self.distinct_mask.count_ones() >= 2 {
-            self.reset();
-            return true;
-        }
-        false
-    }
 }
 
 #[derive(Clone)]
@@ -183,7 +146,6 @@ impl Tip_Impl {
             client,
             indicator: None,
             observed_modifiers: ObservedModifiers::default(),
-            non_editable_burst: NonEditableBurst::default(),
         });
         let advise = (|| {
             let document_sink = self.to_interface::<ITfThreadMgrEventSink>();
@@ -225,7 +187,6 @@ impl Tip_Impl {
         if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
             activation.foreground = foreground;
             activation.observed_modifiers.clear();
-            activation.non_editable_burst.reset();
         }
         if foreground {
             self.refresh_focus(None);
@@ -393,41 +354,16 @@ impl Tip_Impl {
 
         let eaten = if let Some(reason) = non_editable_reason(context) {
             trace!("key in a read-only context ({})", reason.label());
-            let plain_letter = message.is_letter_down(observed);
-            if reason.is_fault() && plain_letter {
+            if reason.is_fault() && message.is_letter_down(observed) {
                 fault!(
                     "key-non-editable",
                     "letter bypassed TIP (test={test}): context not editable ({})",
                     reason.label()
                 );
-            } else if plain_letter {
-                let burst = self
-                    .shared
-                    .state
-                    .borrow_mut()
-                    .activation
-                    .as_mut()
-                    .is_some_and(|a| {
-                        a.non_editable_burst.record(
-                            now_ms,
-                            message.vkey(),
-                            message.is_repeat(),
-                        )
-                    });
-                if burst {
-                    fault!(
-                        "key-non-editable-burst",
-                        "4+ plain letters bypassed TIP in non-editable context ({})",
-                        reason.label()
-                    );
-                }
             }
             self.shared.abort(&target);
             false
         } else {
-            if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
-                activation.non_editable_burst.reset();
-            }
             let (request, stale) = message.request(observed);
             if !stale.is_empty() {
                 if let Some(activation) = &mut self.shared.state.borrow_mut().activation {
@@ -445,9 +381,7 @@ impl Tip_Impl {
                     }
                     false
                 }
-                Some(request) => self
-                    .shared
-                    .request(&target, request, message.is_letter_down(observed)),
+                Some(request) => self.shared.request(&target, request),
                 None => {
                     if message.is_letter_down(observed) {
                         fault!(
@@ -527,23 +461,16 @@ impl Shared {
 
     pub(crate) fn choose(self: &Rc<Self>, target: &Rc<Target>, index: usize) {
         if !target.retired.get() && editable(&target.context) {
-            self.request(target, Request::Select { index }, false);
+            self.request(target, Request::Select { index });
         }
     }
 
-    fn request(self: &Rc<Self>, target: &Rc<Target>, request: Request, plain_letter: bool) -> bool {
+    fn request(self: &Rc<Self>, target: &Rc<Target>, request: Request) -> bool {
         let key_modifiers = match request {
             Request::Key { modifiers, .. } => Some(modifiers),
             _ => None,
         };
-        let is_letter = plain_letter
-            || matches!(
-                request,
-                Request::Key {
-                    keysym,
-                    modifiers: 0
-                } if (0x61..=0x7a).contains(&keysym)
-            );
+        let is_letter = is_plain_lowercase_key(&request);
         let (result, id, indicator) = {
             let mut state = self.state.borrow_mut();
             if target.retired.get()
@@ -677,6 +604,16 @@ impl Shared {
             presentation.close();
         }
     }
+}
+
+fn is_plain_lowercase_key(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Key {
+            keysym,
+            modifiers: 0
+        } if (0x61..=0x7a).contains(keysym)
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -920,7 +857,8 @@ impl ITfTextLayoutSink_Impl for Tip_Impl {
 
 #[cfg(test)]
 mod tests {
-    use super::{NonEditableBurst, NonEditableReason};
+    use super::{NonEditableReason, is_plain_lowercase_key};
+    use weasel_native_protocol::Request;
 
     #[test]
     fn normal_readonly_contexts_are_not_faults() {
@@ -933,27 +871,28 @@ mod tests {
     }
 
     #[test]
-    fn non_editable_burst_fires_only_for_distinct_typing_within_window() {
-        let mut burst = NonEditableBurst::default();
-        // Repeated same key (e.g. scrolling with j) or auto-repeat must not fire.
-        for t in [100, 200, 300, 400, 500] {
-            assert!(!burst.record(t, 0x4a, false));
-        }
-        assert!(!burst.record(550, 0x4b, true));
-        burst.reset();
-
-        // 4 distinct-enough non-repeat letters within 2s fires once and resets.
-        assert!(!burst.record(1_000, 0x41, false));
-        assert!(!burst.record(1_150, 0x53, false));
-        assert!(!burst.record(1_300, 0x44, false));
-        assert!(burst.record(1_450, 0x46, false));
-        assert!(!burst.record(1_500, 0x47, false));
-
-        // Spread wider than 2s window does not fire.
-        burst.reset();
-        assert!(!burst.record(1_000, 0x41, false));
-        assert!(!burst.record(2_000, 0x53, false));
-        assert!(!burst.record(4_500, 0x44, false));
-        assert!(!burst.record(5_000, 0x46, false));
+    fn plain_lowercase_key_excludes_shifted_letters_and_modifiers() {
+        assert!(is_plain_lowercase_key(&Request::Key {
+            keysym: 0x61,
+            modifiers: 0,
+        }));
+        assert!(is_plain_lowercase_key(&Request::Key {
+            keysym: 0x7a,
+            modifiers: 0,
+        }));
+        // Shift+A in Chinese mode is legitimately unhandled by Rime.
+        assert!(!is_plain_lowercase_key(&Request::Key {
+            keysym: 0x41,
+            modifiers: 0x1,
+        }));
+        assert!(!is_plain_lowercase_key(&Request::Key {
+            keysym: 0x61,
+            modifiers: 0x1,
+        }));
+        assert!(!is_plain_lowercase_key(&Request::Key {
+            keysym: 0x61,
+            modifiers: 0x4,
+        }));
+        assert!(!is_plain_lowercase_key(&Request::Select { index: 0 }));
     }
 }
