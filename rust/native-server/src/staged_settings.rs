@@ -89,6 +89,10 @@ impl Stage {
         self.remove()
     }
 
+    pub(crate) fn abort(self) -> io::Result<()> {
+        self.remove()
+    }
+
     fn build(
         &self,
         config: &Config,

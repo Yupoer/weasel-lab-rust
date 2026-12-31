@@ -13,6 +13,7 @@ pub(crate) fn installed_root() -> io::Result<PathBuf> {
     Ok(PathBuf::from(base).join("WeaselRustLab").join("runtime"))
 }
 
+#[derive(Clone)]
 pub(crate) struct Config {
     pub dll: PathBuf,
     pub shared: PathBuf,

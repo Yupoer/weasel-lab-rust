@@ -327,48 +327,11 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
         .map_or_else(PanelColors::default, frontend::palette);
 
     let has_schema = schema_loaded(&engine);
-    // Warm dictionaries and the grammar model before creating the pipe so clients never connect
-    // and time out in Request::Open (ERROR_TIMEOUT / os error 258) while startup is still loading.
-    let mut resident = if has_schema {
-        resident_session(&engine)
-    } else {
-        None
-    };
-
-    let first = Pipe::first(&name).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("could not reserve the Weasel Rust pipe: {error}"),
-        )
-    })?;
-    let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
-        .name("rime-listener".into())
-        .spawn(move || {
-            if let Err(error) = listen(first, &name, &tx) {
-                let _ = tx.send(Event::ListenFailed(error));
-            }
-        })?;
-    println!("Weasel Rust server ready (librime {})", engine.version()?);
-    let installed = installed_root()?;
-    let _tray = if config.user.parent().is_some_and(|root| {
-        root.as_os_str()
-            .eq_ignore_ascii_case(installed.as_os_str())
-    }) {
-        match crate::tray::start() {
-            Ok(tray) => Some(tray),
-            Err(error) => {
-                log!(stderr, "Weasel Rust tray: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
+    let startup_redeploy = startup_redeploy_plan(has_schema, zhuyin_updated, config.mode);
     let mut sessions = HashMap::new();
     let mut pending_settings = None;
     let mut deployed_at = last_build_time(&config);
+    let mut resident = None;
     // `_` keeps the engine's lifetime; a `'_` here would ask for any lifetime instead.
     let redeploy = |sessions: &mut HashMap<Peer, _>,
                     resident: &mut Option<_>,
@@ -447,7 +410,9 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
         result
     };
     let mut health = Health::default();
-    if !has_schema {
+    // Complete any mandatory initial deploy and warm dictionaries before creating the pipe so
+    // clients never connect and time out in Request::Open (os error 258) while startup blocks.
+    if startup_redeploy == StartupRedeploy::BeforePipe {
         crate::tray::deploy_status(weasel_native_protocol::menu::DEPLOY_RUNNING);
         let result = redeploy(
             &mut sessions,
@@ -458,17 +423,42 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
             Rebuild::Always,
         );
         health.record("輸入法啟動時沒有載入輸入方案", result);
-    } else if zhuyin_updated && matches!(config.mode, DataMode::AlreadyDeployed) {
-        crate::tray::deploy_status(weasel_native_protocol::menu::DEPLOY_RUNNING);
-        let result = redeploy(
-            &mut sessions,
-            &mut resident,
-            &mut frontend,
-            &mut colors,
-            &mut deployed_at,
-            Rebuild::IfChanged,
-        );
-        health.record("啟用預覽注音文候選", result);
+    } else if has_schema {
+        resident = resident_session(&engine);
+    }
+
+    let first = Pipe::first(&name).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not reserve the Weasel Rust pipe: {error}"),
+        )
+    })?;
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("rime-listener".into())
+        .spawn(move || {
+            if let Err(error) = listen(first, &name, &tx) {
+                let _ = tx.send(Event::ListenFailed(error));
+            }
+        })?;
+    println!("Weasel Rust server ready (librime {})", engine.version()?);
+    let installed = installed_root()?;
+    let _tray = if config.user.parent().is_some_and(|root| {
+        root.as_os_str()
+            .eq_ignore_ascii_case(installed.as_os_str())
+    }) {
+        match crate::tray::start() {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                log!(stderr, "Weasel Rust tray: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if startup_redeploy == StartupRedeploy::BackgroundStaged {
+        spawn_staged_redeploy(config.clone(), "啟用預覽注音文候選");
     }
     for event in rx {
         match event {
@@ -758,6 +748,81 @@ const SLOW_REQUEST: Duration = Duration::from_millis(100);
 enum Rebuild {
     Always,
     IfChanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupRedeploy {
+    None,
+    BeforePipe,
+    BackgroundStaged,
+}
+
+fn startup_redeploy_plan(
+    has_schema: bool,
+    zhuyin_updated: bool,
+    mode: DataMode,
+) -> StartupRedeploy {
+    if !has_schema {
+        StartupRedeploy::BeforePipe
+    } else if zhuyin_updated && matches!(mode, DataMode::AlreadyDeployed) {
+        StartupRedeploy::BackgroundStaged
+    } else {
+        StartupRedeploy::None
+    }
+}
+
+fn spawn_staged_redeploy(config: Config, reason: &'static str) {
+    if let Err(error) = thread::Builder::new()
+        .name("startup-redeploy".into())
+        .spawn(move || {
+            let result = crate::control::deploying(|| {
+                let changes = last_build_time(&config).map(|at| changed_sources(&config, at));
+                if changes.as_ref().is_some_and(Changes::is_empty) {
+                    return Ok(());
+                }
+                let stage = staged_settings::Stage::prepare_redeploy(&config, changes.as_ref())?;
+                if let Err(error) = crate::control::redeploy(
+                    &config,
+                    ControlAction::PublishSchemaBuild {
+                        stage_id: stage.id(),
+                    },
+                ) {
+                    let _ = stage.abort();
+                    return Err(error);
+                }
+                if let Err(error) = stage.finish() {
+                    log!(
+                        stderr,
+                        "Automatic redeploy published, but the private build could not be removed: {error}"
+                    );
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => log!(stdout, "Automatic redeploy: {reason}"),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    log!(
+                        stdout,
+                        "Automatic redeploy skipped ({reason}): server stopped ({error})"
+                    );
+                }
+                Err(error) => {
+                    log!(stderr, "Automatic redeploy failed ({reason}): {error}");
+                    notify(format!("{reason}，自動重新部署失敗：{error}"), true);
+                }
+            }
+        })
+    {
+        log!(
+            stderr,
+            "Failed to start background redeploy ({reason}): {error}"
+        );
+    }
 }
 
 /// Watches for the "only English comes out" failure: in Chinese mode, plain lowercase letters that
@@ -1065,11 +1130,35 @@ fn disarm(session: &mut Session<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Health, Repair, local_timestamp};
+    use super::{Health, Repair, StartupRedeploy, local_timestamp, startup_redeploy_plan};
     use crate::data::Config;
     use crate::deploy::{changed_sources, last_build_time};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use weasel_rime_engine::DataMode;
+
+    #[test]
+    fn startup_redeploy_never_blocks_an_open_pipe() {
+        assert_eq!(
+            startup_redeploy_plan(false, false, DataMode::AlreadyDeployed),
+            StartupRedeploy::BeforePipe
+        );
+        assert_eq!(
+            startup_redeploy_plan(false, true, DataMode::AlreadyDeployed),
+            StartupRedeploy::BeforePipe
+        );
+        assert_eq!(
+            startup_redeploy_plan(true, true, DataMode::AlreadyDeployed),
+            StartupRedeploy::BackgroundStaged
+        );
+        assert_eq!(
+            startup_redeploy_plan(true, true, DataMode::Deploy),
+            StartupRedeploy::None
+        );
+        assert_eq!(
+            startup_redeploy_plan(true, false, DataMode::AlreadyDeployed),
+            StartupRedeploy::None
+        );
+    }
 
     #[test]
     fn timestamp_has_expected_format() {
