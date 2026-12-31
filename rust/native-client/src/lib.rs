@@ -257,7 +257,13 @@ impl Worker {
             }
             match job {
                 Job::Warm => {
-                    self.prepare(deadline, "warm");
+                    if self.pipe.is_none() {
+                        if Instant::now() < deadline {
+                            self.prepare(deadline, "warm");
+                        } else {
+                            trace!("warm job expired before start");
+                        }
+                    }
                 }
                 Job::Notify(request) => {
                     if let Some(pipe) = &mut self.pipe {

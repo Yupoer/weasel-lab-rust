@@ -125,6 +125,28 @@ fn write_fault_file(line: &str) {
 #[cfg(test)]
 fn write_fault_file(_line: &str) {}
 
+#[cfg(test)]
+pub(crate) fn fault_count_for_test(category: &'static str) -> usize {
+    let Some(map) = FAULT_THROTTLE.get() else {
+        return 0;
+    };
+    let Ok(states) = map.lock() else {
+        return 0;
+    };
+    states
+        .get(category)
+        .map_or(0, |state| 1 + state.suppressed as usize)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_faults_for_test() {
+    if let Some(map) = FAULT_THROTTLE.get()
+        && let Ok(mut states) = map.lock()
+    {
+        states.clear();
+    }
+}
+
 /// `None` when tracing is off, `Some(None)` when only debug output is available.
 fn open() -> Option<Option<Mutex<File>>> {
     let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);

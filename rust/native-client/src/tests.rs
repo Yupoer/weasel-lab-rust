@@ -386,3 +386,40 @@ fn boot_warm_suppresses_not_found_and_timeout_only_during_grace_window() {
         &os_timeout
     ));
 }
+
+#[test]
+fn expired_queued_warm_skips_pipe_open_without_fault() {
+    trace::reset_faults_for_test();
+    let name: Vec<_> = format!(
+        r"\\.\pipe\WeaselRust.ExpiredWarmTest.{}",
+        std::process::id()
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    let (inbox, jobs) = mpsc::channel();
+    let closed = Arc::new(AtomicBool::new(false));
+    inbox
+        .send(Work {
+            job: Job::Warm,
+            deadline: Instant::now() - Duration::from_millis(1),
+        })
+        .unwrap();
+    drop(inbox);
+
+    let mut worker = Worker {
+        name: name.into(),
+        open_request: encode(&Request::Open {
+            application: "expired-warm-test.exe".into(),
+        })
+        .unwrap()
+        .into(),
+        jobs,
+        closed,
+        pipe: None,
+        module: null_mut(),
+    };
+    worker.run();
+
+    assert_eq!(trace::fault_count_for_test("pipe-open"), 0);
+}
