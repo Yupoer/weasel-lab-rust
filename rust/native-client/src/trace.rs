@@ -221,17 +221,19 @@ pub fn fault(category: &'static str, message: std::fmt::Arguments) {
     };
     let line = if suppressed > 0 {
         format!(
-            "[{}] tick={now_tick} {} t{} [{category}] {message} (suppressed {suppressed} similar)",
+            "[{}] tick={now_tick} {} t{} v={} [{category}] {message} (suppressed {suppressed} similar)",
             local_timestamp(),
             process_tag(),
-            unsafe { GetCurrentThreadId() }
+            unsafe { GetCurrentThreadId() },
+            env!("WEASEL_BUILD_COMMIT"),
         )
     } else {
         format!(
-            "[{}] tick={now_tick} {} t{} [{category}] {message}",
+            "[{}] tick={now_tick} {} t{} v={} [{category}] {message}",
             local_timestamp(),
             process_tag(),
-            unsafe { GetCurrentThreadId() }
+            unsafe { GetCurrentThreadId() },
+            env!("WEASEL_BUILD_COMMIT"),
         )
     };
     write_fault_file(&line);

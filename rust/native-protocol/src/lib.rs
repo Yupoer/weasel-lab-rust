@@ -213,3 +213,35 @@ pub fn pipe_name() -> io::Result<Vec<u16>> {
         .chain([0])
         .collect())
 }
+
+/// Builds the session-local mutex name shared by the server and TIP clients for a given pipe.
+pub fn instance_mutex_name(pipe_name: &[u16], role: &str) -> Vec<u16> {
+    let raw = String::from_utf16_lossy(pipe_name.strip_suffix(&[0]).unwrap_or(pipe_name));
+    let suffix = raw
+        .strip_prefix(r"\\.\pipe\")
+        .unwrap_or(&raw)
+        .replace('\\', "_");
+    format!(r"Local\{suffix}.{role}")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::instance_mutex_name;
+
+    #[test]
+    fn instance_mutex_name_strips_pipe_prefix_and_nul() {
+        let pipe: Vec<u16> = r"\\.\pipe\WeaselRust.v1.1.user"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mutex = instance_mutex_name(&pipe, "Instance");
+        assert_eq!(mutex.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16_lossy(&mutex[..mutex.len() - 1]),
+            r"Local\WeaselRust.v1.1.user.Instance"
+        );
+    }
+}

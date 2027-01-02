@@ -6,7 +6,7 @@ use weasel_native_protocol::{MAX_MESSAGE, Reply, decode_reply};
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_PIPE, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
     ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, INVALID_HANDLE_VALUE,
+    GetLastError, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION,
@@ -45,7 +45,7 @@ pub(crate) fn is_timeout(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::TimedOut
         || matches!(
             error.raw_os_error().map(|code| code as u32),
-            Some(ERROR_TIMEOUT | ERROR_SEM_TIMEOUT)
+            Some(ERROR_TIMEOUT | ERROR_SEM_TIMEOUT | WAIT_TIMEOUT)
         )
 }
 

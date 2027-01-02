@@ -15,14 +15,17 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use weasel_native_protocol::{Frame, Reply, Request, encode, pipe_name};
-use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HMODULE};
+use weasel_native_protocol::{Frame, Reply, Request, encode, instance_mutex_name, pipe_name};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, FreeLibrary, GetLastError, HMODULE,
+};
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::LibraryLoader::{
     FreeLibraryAndExitThread, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    CREATE_NO_WINDOW, CreateThread, OpenMutexW, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
 /// Long enough to absorb a brief dictionary page-in or staged build swap (~150-250 ms) without
@@ -213,6 +216,7 @@ impl Client {
             jobs,
             closed: closed.clone(),
             pipe: None,
+            session_used: false,
             module,
         }));
         WORKERS.fetch_add(1, Ordering::Relaxed);
@@ -246,10 +250,16 @@ struct Worker {
     jobs: mpsc::Receiver<Work>,
     closed: Arc<AtomicBool>,
     pipe: Option<Pipe>,
+    session_used: bool,
     module: HMODULE,
 }
 
 impl Worker {
+    fn drop_pipe(&mut self) {
+        self.pipe = None;
+        self.session_used = false;
+    }
+
     fn run(&mut self) {
         while let Ok(Work { job, deadline }) = self.jobs.recv() {
             if self.closed.load(Ordering::Acquire) {
@@ -277,49 +287,49 @@ impl Worker {
                             Ok(encoded) => encoded,
                             Err(error) => {
                                 fault!("ipc-notify", "{kind} notify encode error: {error}");
-                                self.pipe = None;
+                                self.drop_pipe();
                                 continue;
                             }
                         };
                         match pipe.exchange(&encoded, deadline, || true) {
                             Ok(Some(Reply::Input(_))) => {}
                             Ok(None) => {
-                                if is_clear {
+                                if is_clear && self.session_used {
                                     fault!(
                                         "ipc-notify",
                                         "clear notify expired before submit, dropping pipe"
                                     );
-                                    self.pipe = None;
+                                    self.drop_pipe();
                                 } else {
                                     trace!("{kind} notify expired before submit; keeping pipe");
                                 }
                             }
                             Ok(Some(Reply::Error(message))) => {
                                 fault!("ipc-notify", "{kind} notify rejected by server: {message}");
-                                self.pipe = None;
+                                self.drop_pipe();
                             }
                             Ok(Some(Reply::Control(_))) => {
                                 fault!(
                                     "ipc-notify",
                                     "unexpected control reply to {kind} notify, dropping pipe"
                                 );
-                                self.pipe = None;
+                                self.drop_pipe();
                             }
                             Err(ExchangeError::DisconnectedBeforeSend(error)) => {
                                 // Server restarted or exited; the old session is already gone.
                                 trace!("{kind} notify saw server disconnect: {error}");
-                                self.pipe = None;
+                                self.drop_pipe();
                             }
                             Err(ExchangeError::Io(error)) if pipe::is_disconnected(&error) => {
                                 trace!("{kind} notify pipe disconnected: {error}");
-                                self.pipe = None;
+                                self.drop_pipe();
                             }
                             Err(ExchangeError::Io(error)) => {
                                 fault!(
                                     "ipc-notify",
                                     "{kind} notify pipe error, dropping pipe: {error}"
                                 );
-                                self.pipe = None;
+                                self.drop_pipe();
                             }
                         }
                     }
@@ -333,7 +343,7 @@ impl Worker {
                     if completion.send(result).is_err()
                         && phase.load(Ordering::Acquire) == SUBMITTED
                     {
-                        self.pipe = None;
+                        self.drop_pipe();
                     }
                 }
             }
@@ -348,16 +358,25 @@ impl Worker {
                 Ok(pipe) => return Some(pipe),
                 Err(error) => {
                     if error.kind() == io::ErrorKind::NotFound {
-                        if !launched {
+                        let starting = server_instance_starting(&self.name);
+                        if !starting && !launched {
                             launched = maybe_start_installed_server();
                         }
-                        if launched {
+                        if starting || launched || via == "call-reconnect" {
                             let remaining = deadline.saturating_duration_since(Instant::now());
                             if !remaining.is_zero() {
                                 std::thread::sleep(remaining.min(Duration::from_millis(40)));
                                 if Instant::now() < deadline {
                                     continue;
                                 }
+                            }
+                        }
+                    } else if pipe::is_disconnected(&error) {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if !remaining.is_zero() {
+                            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+                            if Instant::now() < deadline {
+                                continue;
                             }
                         }
                     }
@@ -382,25 +401,47 @@ impl Worker {
     fn prepare(&mut self, deadline: Instant, via: &str) -> Option<&mut Pipe> {
         if self.pipe.is_none() {
             let started = Instant::now();
-            let mut pipe = self.open_pipe(deadline, via)?;
-            let opened = pipe.exchange(&self.open_request, deadline, || true);
-            if !matches!(opened, Ok(Some(Reply::Input(_)))) {
-                let reason = match opened {
+            for attempt in 0..2 {
+                let mut pipe = self.open_pipe(deadline, via)?;
+                let opened = pipe.exchange(&self.open_request, deadline, || true);
+                if matches!(opened, Ok(Some(Reply::Input(_)))) {
+                    trace!("session opened");
+                    self.pipe = Some(pipe);
+                    self.session_used = false;
+                    return self.pipe.as_mut();
+                }
+                let disconnected = matches!(
+                    &opened,
+                    Err(ExchangeError::DisconnectedBeforeSend(_))
+                ) || matches!(
+                    &opened,
+                    Err(ExchangeError::Io(error)) if pipe::is_disconnected(error)
+                );
+                if attempt == 0 && disconnected && Instant::now() < deadline {
+                    trace!("pipe disconnected during session open; retrying");
+                    continue;
+                }
+                let reason = match &opened {
                     Err(ExchangeError::DisconnectedBeforeSend(error))
                     | Err(ExchangeError::Io(error)) => format!("{error}"),
                     Ok(None) => "deadline expired before open submit".into(),
                     Ok(Some(Reply::Error(message))) => format!("server error: {message}"),
                     Ok(Some(_)) => "unexpected reply".into(),
                 };
-                fault!(
-                    "session-open",
-                    "failed to open Rime session (via={via}, elapsed={}ms): {reason}",
-                    started.elapsed().as_millis()
-                );
+                if should_suppress_boot_warm_open(via, unsafe { GetTickCount64() }, &opened) {
+                    trace!(
+                        "session open not ready yet during boot warm (elapsed={}ms): {reason}",
+                        started.elapsed().as_millis()
+                    );
+                } else {
+                    fault!(
+                        "session-open",
+                        "failed to open Rime session (via={via}, elapsed={}ms): {reason}",
+                        started.elapsed().as_millis()
+                    );
+                }
                 return None;
             }
-            trace!("session opened");
-            self.pipe = Some(pipe);
         }
         self.pipe.as_mut()
     }
@@ -417,12 +458,20 @@ impl Worker {
             let had_pipe = self.pipe.is_some();
             let via = if attempt == 0 { "call" } else { "call-reconnect" };
             let pipe = self.prepare(deadline, via).ok_or(RequestError::Unsent)?;
+            let mut submitted = false;
             match pipe.exchange(&request, deadline, || {
-                phase
+                let ok = phase
                     .compare_exchange(PENDING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+                    .is_ok();
+                if ok {
+                    submitted = true;
+                }
+                ok
             }) {
-                Ok(Some(Reply::Input(result))) => return Ok(result),
+                Ok(Some(Reply::Input(result))) => {
+                    self.session_used = true;
+                    return Ok(result);
+                }
                 Ok(None) => {
                     if phase.load(Ordering::Acquire) != CANCELLED {
                         fault!(
@@ -434,11 +483,11 @@ impl Worker {
                 }
                 Ok(Some(Reply::Error(message))) => {
                     fault!("server-rejected", "server rejected request: {message}");
-                    self.pipe = None;
+                    self.drop_pipe();
                     return Err(RequestError::Rejected(message));
                 }
                 Err(ExchangeError::DisconnectedBeforeSend(error)) => {
-                    self.pipe = None;
+                    self.drop_pipe();
                     // Cached pipe died before this request was sent (e.g. server restarted for an
                     // update). Re-open and retry once so even the very first key succeeds cleanly.
                     let phase_ready = phase.load(Ordering::Acquire) == PENDING
@@ -458,13 +507,16 @@ impl Worker {
                     return Err(RequestError::Unsent);
                 }
                 Err(ExchangeError::Io(error)) => {
+                    if submitted {
+                        self.session_used = true;
+                    }
                     fault!("ipc-io", "pipe exchange failed: {error}");
-                    self.pipe = None;
+                    self.drop_pipe();
                     return Err(RequestError::Indeterminate);
                 }
                 Ok(Some(Reply::Control(_))) => {
                     fault!("ipc-protocol", "unexpected control reply for input request");
-                    self.pipe = None;
+                    self.drop_pipe();
                     return Err(RequestError::Indeterminate);
                 }
             }
@@ -476,7 +528,36 @@ impl Worker {
 fn should_suppress_boot_warm(via: &str, tick_ms: u64, error: &io::Error) -> bool {
     via == "warm"
         && tick_ms < BOOT_WARM_GRACE_MS
-        && (error.kind() == io::ErrorKind::NotFound || pipe::is_timeout(error))
+        && (error.kind() == io::ErrorKind::NotFound
+            || pipe::is_timeout(error)
+            || pipe::is_disconnected(error))
+}
+
+fn should_suppress_boot_warm_open(
+    via: &str,
+    tick_ms: u64,
+    opened: &Result<Option<Reply>, ExchangeError>,
+) -> bool {
+    if via != "warm" || tick_ms >= BOOT_WARM_GRACE_MS {
+        return false;
+    }
+    match opened {
+        Ok(None) | Err(ExchangeError::DisconnectedBeforeSend(_)) => true,
+        Err(ExchangeError::Io(error)) => pipe::is_timeout(error) || pipe::is_disconnected(error),
+        _ => false,
+    }
+}
+
+/// True when a server instance for `pipe_name` already holds its session-local instance mutex
+/// (for example while warming dictionaries during boot or restart before opening the pipe).
+fn server_instance_starting(pipe_name: &[u16]) -> bool {
+    let mutex_name = instance_mutex_name(pipe_name, "Instance");
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr()) };
+    if !handle.is_null() {
+        unsafe { CloseHandle(handle) };
+        return true;
+    }
+    unsafe { GetLastError() == ERROR_ACCESS_DENIED }
 }
 
 /// Ensures the installed server is starting when a Medium-integrity host cannot find the pipe.

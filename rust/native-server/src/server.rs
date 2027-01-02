@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use weasel_native_protocol::{
     Candidate, Composition, ControlAction, ControlResult, DictionaryAction, Frame, MAX_MESSAGE,
-    Menu, PanelColors, Reply, Request, decode_request, encode, pipe_name,
+    Menu, PanelColors, Reply, Request, decode_request, encode, instance_mutex_name, pipe_name,
 };
 use weasel_rime_engine::deploy::Changes;
 use weasel_rime_engine::settings::INLINE_PREEDIT_CHOICE;
@@ -246,18 +246,6 @@ enum SettingsReload {
     PreparedBuild(u64),
 }
 
-pub(crate) fn instance_mutex_name(pipe_name: &[u16], role: &str) -> Vec<u16> {
-    let raw = String::from_utf16_lossy(pipe_name.strip_suffix(&[0]).unwrap_or(pipe_name));
-    let suffix = raw
-        .strip_prefix(r"\\.\pipe\")
-        .unwrap_or(&raw)
-        .replace('\\', "_");
-    format!(r"Local\{suffix}.{role}")
-        .encode_utf16()
-        .chain([0])
-        .collect()
-}
-
 /// True when a server instance for `pipe_name` is already starting or running in this session.
 pub(crate) fn instance_exists(pipe_name: &[u16]) -> bool {
     let mutex_name = instance_mutex_name(pipe_name, "Instance");
@@ -458,7 +446,7 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
         None
     };
     if startup_redeploy == StartupRedeploy::BackgroundStaged {
-        spawn_staged_redeploy(config.clone(), "啟用預覽注音文候選");
+        spawn_staged_redeploy(config.clone(), "啟用預覽注音文候選", Rebuild::IfChanged);
     }
     for event in rx {
         match event {
@@ -672,16 +660,12 @@ pub(crate) fn run(config: Config) -> io::Result<()> {
                         );
                     }
                     Some(Repair::Redeploy) => {
-                        crate::tray::deploy_status(weasel_native_protocol::menu::DEPLOY_RUNNING);
-                        let result = redeploy(
-                            &mut sessions,
-                            &mut resident,
-                            &mut frontend,
-                            &mut colors,
-                            &mut deployed_at,
+                        health.begin_redeploy();
+                        spawn_staged_redeploy(
+                            config.clone(),
+                            "偵測到無法輸入中文",
                             Rebuild::Always,
                         );
-                        health.record("偵測到無法輸入中文", result);
                     }
                     None => {}
                 }
@@ -771,15 +755,22 @@ fn startup_redeploy_plan(
     }
 }
 
-fn spawn_staged_redeploy(config: Config, reason: &'static str) {
+fn spawn_staged_redeploy(config: Config, reason: &'static str, rebuild: Rebuild) {
     if let Err(error) = thread::Builder::new()
-        .name("startup-redeploy".into())
+        .name("staged-redeploy".into())
         .spawn(move || {
             let result = crate::control::deploying(|| {
-                let changes = last_build_time(&config).map(|at| changed_sources(&config, at));
-                if changes.as_ref().is_some_and(Changes::is_empty) {
-                    return Ok(());
-                }
+                let changes = match rebuild {
+                    Rebuild::Always => None,
+                    Rebuild::IfChanged => {
+                        let changes =
+                            last_build_time(&config).map(|at| changed_sources(&config, at));
+                        if changes.as_ref().is_some_and(Changes::is_empty) {
+                            return Ok(());
+                        }
+                        changes
+                    }
+                };
                 let stage = staged_settings::Stage::prepare_redeploy(&config, changes.as_ref())?;
                 if let Err(error) = crate::control::redeploy(
                     &config,
@@ -885,9 +876,14 @@ impl Health {
         Some(Repair::Redeploy)
     }
 
-    fn record(&mut self, reason: &str, result: io::Result<()>) {
+    fn begin_redeploy(&mut self) {
+        self.session_reopened = false;
         self.repaired = Some(Instant::now());
         self.gave_up = false;
+    }
+
+    fn record(&mut self, reason: &str, result: io::Result<()>) {
+        self.begin_redeploy();
         crate::tray::deploy_status(if result.is_ok() {
             weasel_native_protocol::menu::DEPLOY_DONE
         } else {
@@ -906,7 +902,10 @@ impl Health {
 }
 
 fn notify(text: String, error: bool) {
+    #[cfg(test)]
+    let _ = (text, error);
     // Without a resident tray icon the banner waits for Windows; keep that off the engine thread.
+    #[cfg(not(test))]
     thread::spawn(move || crate::tray::notify(&text, error));
 }
 
@@ -1193,6 +1192,12 @@ mod tests {
         assert_eq!(lose_letters(&mut health), Some(Repair::Session));
         assert_eq!(health.observe(true, false), None);
         assert_eq!(lose_letters(&mut health), Some(Repair::Session));
+
+        // Once a background redeploy starts, repeated misses honor the cooldown instead of
+        // spawning duplicate concurrent builds.
+        health.begin_redeploy();
+        assert_eq!(lose_letters(&mut health), Some(Repair::Session));
+        assert_eq!(lose_letters(&mut health), None);
     }
 
     #[test]
